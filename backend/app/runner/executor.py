@@ -28,7 +28,13 @@ from app.db.database import (
     utc_now_iso,
 )
 from app.db.storage import get_blueprint, get_task
-from app.runner.sandbox import create_isolated_sandbox, extract_sandbox_git_diff, resolve_workspace_source
+from app.runner.sandbox import (
+    create_isolated_sandbox,
+    extract_sandbox_git_diff,
+    prune_repo_worktrees,
+    remove_isolated_sandbox,
+    resolve_workspace_source,
+)
 from app.runner.transcript_parsers import estimate_cost_usd, parse_stream_json_line
 from app.schemas.blueprint import AgentArchitecture, HarnessType
 from app.schemas.evaluation import (
@@ -179,7 +185,7 @@ def clear_stale_runs() -> ClearStaleRunsResponse:
             sp = Path(r.sandbox_path)
             try:
                 if WORKSPACES_DIR.resolve() in sp.resolve().parents and sp.exists():
-                    shutil.rmtree(sp, ignore_errors=True)
+                    remove_isolated_sandbox(sp)
             except Exception:
                 pass
 
@@ -191,8 +197,10 @@ def clear_stale_runs() -> ClearStaleRunsResponse:
             live_ids = set(_starting_run_ids) | set(_active_tasks.keys()) | set(_active_processes.keys())
         for child in WORKSPACES_DIR.glob("run-*"):
             if child.is_dir() and child.name not in known_ids and child.name not in live_ids:
-                shutil.rmtree(child, ignore_errors=True)
+                remove_isolated_sandbox(child)
                 removed_orphans += 1
+
+    prune_repo_worktrees()
 
     return ClearStaleRunsResponse(
         cleared_count=len(cleared_ids),

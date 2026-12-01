@@ -188,6 +188,10 @@ def test_end_to_end_api_run_evaluation_ab_compare_and_advisor(client: TestClient
     assert del_resp.status_code == 200
     assert del_resp.json()["deleted"] is True
 
+    del2_resp = client.delete(f"/api/runs/{run2_id}")
+    assert del2_resp.status_code == 200
+    assert del2_resp.json()["deleted"] is True
+
 
 def test_deploy_and_evaluate_specific_project_directory(client: TestClient, tmp_path: Path):
     """Verify deploying an architecture to a project folder, evaluating that folder, and generating project-specific Advisor improvements."""
@@ -1359,6 +1363,125 @@ def test_mcp_catalog_detection_and_override_preserve_cwd_headers_and_opencode(tm
     catalog_by_id = {entry["id"]: entry for entry in catalog_data["mcp_servers"]}
     assert catalog_by_id["win-stdio"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
     assert catalog_by_id["sse-remote"]["url"] == "https://mcp.internal/sse"
+
+
+def test_sandbox_worktree_cleanup_on_delete_and_stale_clear(client: TestClient, tmp_path: Path):
+    """Verify remove_isolated_sandbox, DELETE /api/runs/{run_id}, and clear_stale_runs cleanly detach and prune git worktrees."""
+    import uuid
+    from app.db.database import save_run, utc_now_iso
+    from app.runner.sandbox import create_isolated_sandbox, remove_isolated_sandbox
+    from app.schemas.evaluation import RunRecordSchema
+
+    # 1. Create a temporary git repository (never touching ROOT_DIR worktrees)
+    repo = tmp_path / "temp_git_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@harnessforge.local"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "HarnessForge Test"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "README.md").write_text("# Temp Repo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=str(repo), check=True, capture_output=True)
+
+    bp_tuple = get_blueprint("solo-generalist")
+    assert bp_tuple is not None
+    compiled = compile_architecture(bp_tuple[0], harness="claude_code", run_id="wt-test-compile")
+
+    def _worktree_paths(repo_dir: Path) -> list[str]:
+        res = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=str(repo_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return [line[len("worktree "):].strip() for line in res.stdout.splitlines() if line.startswith("worktree ")]
+
+    created_run_ids: list[str] = []
+    created_sandboxes: list[Path] = []
+    try:
+        # 2. Direct create_isolated_sandbox -> remove_isolated_sandbox (including read-only file)
+        direct_id = f"run-test-direct-{uuid.uuid4().hex[:8]}"
+        sandbox_direct = create_isolated_sandbox(direct_id, str(repo), compiled)
+        created_sandboxes.append(sandbox_direct)
+        assert sandbox_direct.exists()
+        assert (repo / ".git" / "worktrees" / sandbox_direct.name).exists()
+        assert len(_worktree_paths(repo)) == 2
+
+        ro_file = sandbox_direct / "readonly_test.txt"
+        ro_file.write_text("locked content", encoding="utf-8")
+        ro_file.chmod(0o444)
+
+        remove_isolated_sandbox(sandbox_direct)
+        assert not sandbox_direct.exists()
+        assert not (repo / ".git" / "worktrees" / sandbox_direct.name).exists()
+        remaining_paths = _worktree_paths(repo)
+        assert len(remaining_paths) == 1
+        assert Path(remaining_paths[0]).resolve() == repo.resolve()
+
+        # 3. DELETE /api/runs/{run_id} detaches & prunes worktree on the temp git repo
+        del_id = f"run-test-del-{uuid.uuid4().hex[:8]}"
+        created_run_ids.append(del_id)
+        sandbox_del = create_isolated_sandbox(del_id, str(repo), compiled)
+        created_sandboxes.append(sandbox_del)
+        assert (repo / ".git" / "worktrees" / sandbox_del.name).exists()
+        save_run(
+            RunRecordSchema(
+                id=del_id,
+                architecture_id="solo-generalist",
+                architecture_name="Solo Generalist",
+                architecture_version="1.0.0",
+                task_id="bugfix-auth-token",
+                task_name="Worktree Delete Test",
+                harness="claude_code",
+                mode="simulated_benchmark",
+                status="completed",
+                sandbox_path=str(sandbox_del),
+                cli_command="claude",
+                started_at=utc_now_iso(),
+            )
+        )
+        del_resp = client.delete(f"/api/runs/{del_id}")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+        assert not sandbox_del.exists()
+        assert not (repo / ".git" / "worktrees" / sandbox_del.name).exists()
+        assert len(_worktree_paths(repo)) == 1
+
+        # 4. clear_stale_runs() (DELETE /api/runs/stale) detaches & prunes worktree on the temp git repo
+        stale_id = f"run-test-stale-{uuid.uuid4().hex[:8]}"
+        created_run_ids.append(stale_id)
+        sandbox_stale = create_isolated_sandbox(stale_id, str(repo), compiled)
+        created_sandboxes.append(sandbox_stale)
+        assert (repo / ".git" / "worktrees" / sandbox_stale.name).exists()
+        save_run(
+            RunRecordSchema(
+                id=stale_id,
+                architecture_id="solo-generalist",
+                architecture_name="Solo Generalist",
+                architecture_version="1.0.0",
+                task_id="bugfix-auth-token",
+                task_name="Worktree Stale Clear Test",
+                harness="claude_code",
+                mode="simulated_benchmark",
+                status="cancelled",
+                sandbox_path=str(sandbox_stale),
+                cli_command="claude",
+                started_at=utc_now_iso(),
+            )
+        )
+        clear_resp = client.delete("/api/runs/stale")
+        assert clear_resp.status_code == 200
+        assert stale_id in clear_resp.json()["cleared_run_ids"]
+        assert not sandbox_stale.exists()
+        assert not (repo / ".git" / "worktrees" / sandbox_stale.name).exists()
+        assert len(_worktree_paths(repo)) == 1
+    finally:
+        for rid in created_run_ids:
+            client.delete(f"/api/runs/{rid}")
+        for sb in created_sandboxes:
+            if sb.exists():
+                remove_isolated_sandbox(sb)
+
 
 
 

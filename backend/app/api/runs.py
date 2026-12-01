@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -43,6 +42,7 @@ from app.runner.executor import (
     start_execution_run,
     stop_active_run,
 )
+from app.runner.sandbox import prune_repo_worktrees, remove_isolated_sandbox
 from app.schemas.blueprint import HarnessType
 from app.schemas.evaluation import (
     ActiveRunStatusResponse,
@@ -449,17 +449,22 @@ def api_delete_run(run_id: str) -> Dict[str, Any]:
         )
     run = get_run(run_id)
     existed = delete_run(run_id)
+    removed_sandbox = False
     if run and run.sandbox_path:
         try:
             sp = Path(run.sandbox_path)
             if WORKSPACES_DIR.resolve() in sp.resolve().parents and sp.exists():
-                shutil.rmtree(sp, ignore_errors=True)
+                remove_isolated_sandbox(sp)
+                removed_sandbox = True
         except Exception:
             pass
     else:
         orphan_sandbox = WORKSPACES_DIR / run_id
         if orphan_sandbox.exists() and orphan_sandbox.is_dir():
-            shutil.rmtree(orphan_sandbox, ignore_errors=True)
+            remove_isolated_sandbox(orphan_sandbox)
+            removed_sandbox = True
+    if not removed_sandbox:
+        prune_repo_worktrees()
     if not existed:
         return {"deleted": False, "already_missing": True, "id": run_id}
     return {"deleted": True, "already_missing": False, "id": run_id}
@@ -477,5 +482,6 @@ def api_delete_all_runs() -> Dict[str, Any]:
     count = delete_all_runs()
     if WORKSPACES_DIR.exists():
         for child in WORKSPACES_DIR.glob("run-*"):
-            shutil.rmtree(child, ignore_errors=True)
+            remove_isolated_sandbox(child)
+    prune_repo_worktrees()
     return {"deleted_all": True, "deleted_count": count}

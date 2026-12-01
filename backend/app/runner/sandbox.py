@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
+import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from app.compilers import deploy_compiled_files
 from app.config import ROOT_DIR, WORKSPACES_DIR, ensure_directories
@@ -61,6 +64,114 @@ def is_git_repo(path: Path) -> bool:
         return False
 
 
+def _long_path(path: Path) -> Path:
+    resolved = path.resolve()
+    if os.name == "nt":
+        raw = str(resolved)
+        if not raw.startswith("\\\\?\\"):
+            if raw.startswith("\\\\"):
+                return Path("\\\\?\\UNC\\" + raw.lstrip("\\"))
+            return Path("\\\\?\\" + raw)
+    return resolved
+
+
+def _rmtree_force(path: Path) -> None:
+    """Forcibly delete a directory tree, clearing read-only attributes (e.g. git objects on Windows)."""
+    target = _long_path(path)
+    if not target.exists():
+        return
+
+    def _handle_remove_error(func: Any, target_path: str, exc: Any) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        try:
+            os.chmod(target_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(target_path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_handle_remove_error)
+    else:
+        shutil.rmtree(target, onerror=_handle_remove_error)
+
+
+def _resolve_worktree_parent_repo(sandbox_dir: Path) -> Optional[Path]:
+    """Resolve the parent git repository root for a git worktree directory, or None if not a worktree."""
+    dot_git = sandbox_dir / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        content = dot_git.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    gitdir_target: Optional[str] = None
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("gitdir:"):
+            gitdir_target = stripped.split(":", 1)[1].strip()
+            break
+    if not gitdir_target:
+        return None
+
+    cand = Path(gitdir_target)
+    gitdir = cand.resolve() if cand.is_absolute() else (sandbox_dir / cand).resolve()
+
+    common_git_dir: Optional[Path] = None
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            commondir_text = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if commondir_text:
+                cm_cand = Path(commondir_text)
+                common_git_dir = (
+                    cm_cand.resolve() if cm_cand.is_absolute() else (gitdir / cm_cand).resolve()
+                )
+        except OSError:
+            common_git_dir = None
+
+    if common_git_dir is None and gitdir.parent.name == "worktrees":
+        common_git_dir = gitdir.parent.parent.resolve()
+
+    if common_git_dir is None:
+        return None
+    parent_repo = common_git_dir.parent
+    return parent_repo if (parent_repo / ".git").exists() else None
+
+
+def prune_repo_worktrees(repo_root: Path = ROOT_DIR) -> None:
+    """Prune stale git worktree administrative metadata from `repo_root` when it is a git repository."""
+    if is_git_repo(repo_root):
+        _run_git(["worktree", "prune"], cwd=repo_root)
+
+
+def remove_isolated_sandbox(sandbox_dir: Path) -> None:
+    """Cleanly detach any git worktree registration (including nested sandboxes) and remove `sandbox_dir`."""
+    nested_ws = sandbox_dir / ".harness-workspaces"
+    if nested_ws.is_dir():
+        nested_runs = sorted(
+            (c for c in nested_ws.iterdir() if c.is_dir() and c.name.startswith("run-")),
+            key=lambda p: (len(p.parts), len(str(p))),
+            reverse=True,
+        )
+        for child in nested_runs:
+            remove_isolated_sandbox(child)
+
+    parent_repo = _resolve_worktree_parent_repo(sandbox_dir)
+    if parent_repo is not None:
+        rm_res = _run_git(["worktree", "remove", "--force", str(sandbox_dir)], cwd=parent_repo)
+        if rm_res.returncode != 0:
+            _run_git(["worktree", "unlock", str(sandbox_dir)], cwd=parent_repo)
+            _run_git(["worktree", "remove", "--force", str(sandbox_dir)], cwd=parent_repo)
+
+    if sandbox_dir.exists():
+        _rmtree_force(sandbox_dir)
+
+    if parent_repo is not None:
+        prune_repo_worktrees(parent_repo)
+
+
 def create_isolated_sandbox(
     run_id: str,
     workspace_source: str,
@@ -73,10 +184,11 @@ def create_isolated_sandbox(
     sandbox_dir = (WORKSPACES_DIR / run_id).resolve()
 
     if sandbox_dir.exists():
-        shutil.rmtree(sandbox_dir, ignore_errors=True)
+        remove_isolated_sandbox(sandbox_dir)
 
     used_worktree = False
     if is_git_repo(source_path):
+        prune_repo_worktrees(source_path)
         target_ref = base_commit or "HEAD"
         wt_res = _run_git(["worktree", "add", "--detach", str(sandbox_dir), target_ref], cwd=source_path)
         if wt_res.returncode == 0 and sandbox_dir.exists():
