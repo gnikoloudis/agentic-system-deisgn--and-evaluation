@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from app.schemas.blueprint import AgentArchitecture, HarnessType
+from app.utils.unicode import SanitizedBaseModel
 
 
 RunMode = Literal["headless", "interactive", "simulated_benchmark"]
@@ -21,7 +22,7 @@ RunStatus = Literal[
 ]
 
 
-class TelemetryEvent(BaseModel):
+class TelemetryEvent(SanitizedBaseModel):
     """A normalized lifecycle or tool telemetry event captured via hooks or native transcript."""
 
     id: Optional[int] = None
@@ -56,7 +57,7 @@ class TelemetryEvent(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
-class VerifierCheckResult(BaseModel):
+class VerifierCheckResult(SanitizedBaseModel):
     check_id: str
     name: str
     type: str
@@ -68,7 +69,7 @@ class VerifierCheckResult(BaseModel):
     duration_ms: float = 0.0
 
 
-class NodeMetricsBreakdown(BaseModel):
+class NodeMetricsBreakdown(SanitizedBaseModel):
     """Per-agent / per-node resource and performance breakdown."""
 
     node_id: str
@@ -88,7 +89,7 @@ class NodeMetricsBreakdown(BaseModel):
     time_share_pct: float = 0.0
 
 
-class TrajectoryMetrics(BaseModel):
+class TrajectoryMetrics(SanitizedBaseModel):
     """Layer 2: Architecture & Trajectory Efficiency Metrics."""
 
     total_duration_ms: float = 0.0
@@ -125,7 +126,7 @@ class TrajectoryMetrics(BaseModel):
     bottleneck_warnings: List[str] = Field(default_factory=list)
 
 
-class JudgeDimensionScore(BaseModel):
+class JudgeDimensionScore(SanitizedBaseModel):
     dimension_id: str
     name: str
     score: float = Field(..., ge=1.0, le=5.0, description="Score from 1.0 to 5.0")
@@ -133,7 +134,7 @@ class JudgeDimensionScore(BaseModel):
     rationale: str
 
 
-class JudgeEvaluation(BaseModel):
+class JudgeEvaluation(SanitizedBaseModel):
     """Layer 3: LLM-as-a-Judge & Human Evaluation."""
 
     provider_used: str = "harness_cli"
@@ -147,7 +148,7 @@ class JudgeEvaluation(BaseModel):
     human_notes: Optional[str] = None
 
 
-class EvaluationReport(BaseModel):
+class EvaluationReport(SanitizedBaseModel):
     """Full 4-Layer Evaluation Report for a completed run."""
 
     run_id: str
@@ -172,14 +173,14 @@ class EvaluationReport(BaseModel):
     changed_files: List[str] = Field(default_factory=list)
 
 
-class AdvisorDiagnosisItem(BaseModel):
+class AdvisorDiagnosisItem(SanitizedBaseModel):
     severity: Literal["critical", "warning", "optimization"]
     target_component: str
     finding: str
     recommendation: str
 
 
-class AdvisorSuggestion(BaseModel):
+class AdvisorSuggestion(SanitizedBaseModel):
     """AI Architecture Advisor output proposing an actionable v2 architecture blueprint."""
 
     run_id: str
@@ -195,7 +196,7 @@ class AdvisorSuggestion(BaseModel):
     unified_yaml_diff: str
 
 
-class RunRecordSchema(BaseModel):
+class RunRecordSchema(SanitizedBaseModel):
     id: str
     architecture_id: str
     architecture_name: str
@@ -215,7 +216,7 @@ class RunRecordSchema(BaseModel):
     error_message: Optional[str] = None
 
 
-class StartRunRequest(BaseModel):
+class StartRunRequest(SanitizedBaseModel):
     architecture_id: str
     task_id: str
     harness: HarnessType = "claude_code"
@@ -224,12 +225,12 @@ class StartRunRequest(BaseModel):
     auto_evaluate: bool = True
 
 
-class HumanGradeRequest(BaseModel):
+class HumanGradeRequest(SanitizedBaseModel):
     rating: float = Field(..., ge=1.0, le=5.0)
     notes: str = ""
 
 
-class ABComparisonResponse(BaseModel):
+class ABComparisonResponse(SanitizedBaseModel):
     run_ids: List[str]
     runs: List[RunRecordSchema]
     winner_run_id: Optional[str] = None
@@ -237,7 +238,7 @@ class ABComparisonResponse(BaseModel):
     key_takeaways: List[str] = Field(default_factory=list)
 
 
-class PreflightCheckItem(BaseModel):
+class PreflightCheckItem(SanitizedBaseModel):
     id: str
     name: str
     status: Literal["pass", "warn", "fail"]
@@ -245,26 +246,26 @@ class PreflightCheckItem(BaseModel):
     detail: Optional[str] = None
 
 
-class PreflightCheckRequest(BaseModel):
+class PreflightCheckRequest(SanitizedBaseModel):
     architecture_id: str
     task_id: str
     harness: HarnessType = "claude_code"
     mode: RunMode = "simulated_benchmark"
 
 
-class PreflightCheckResponse(BaseModel):
+class PreflightCheckResponse(SanitizedBaseModel):
     ready: bool
     checks: List[PreflightCheckItem] = Field(default_factory=list)
     active_run_id: Optional[str] = None
     stale_run_count: int = 0
 
 
-class ActiveRunStatusResponse(BaseModel):
+class ActiveRunStatusResponse(SanitizedBaseModel):
     has_active_run: bool
     active_run: Optional[RunRecordSchema] = None
 
 
-class ClearStaleRunsResponse(BaseModel):
+class ClearStaleRunsResponse(SanitizedBaseModel):
     cleared_count: int
     cleared_run_ids: List[str] = Field(default_factory=list)
     removed_orphan_sandboxes: int = 0

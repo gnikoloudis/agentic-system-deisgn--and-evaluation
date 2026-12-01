@@ -4,22 +4,22 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
 
 from app.db.storage import delete_task, get_task, list_tasks, save_task, yaml_to_task
 from app.schemas.task import TaskSpec
+from app.utils.unicode import SanitizedBaseModel
 
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
-class TaskWithYamlResponse(BaseModel):
+class TaskWithYamlResponse(SanitizedBaseModel):
     task: TaskSpec
     raw_yaml: str
     file_path: str
 
 
-class SaveTaskRequest(BaseModel):
+class SaveTaskRequest(SanitizedBaseModel):
     task: Optional[TaskSpec] = None
     raw_yaml: Optional[str] = None
     previous_id: Optional[str] = None

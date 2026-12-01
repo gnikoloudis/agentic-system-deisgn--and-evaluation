@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.schemas.blueprint import HarnessType
 from app.schemas.evaluation import TelemetryEvent
+from app.utils.unicode import json_loads_sanitized, read_text_sanitized
 
 
 def _utc_now() -> str:
@@ -98,7 +98,10 @@ def parse_stream_json_line(
     if not line or not line.startswith("{"):
         return None
     try:
-        payload: Dict[str, Any] = json.loads(line)
+        loaded = json_loads_sanitized(line)
+        if not isinstance(loaded, dict):
+            return None
+        payload: Dict[str, Any] = loaded
     except Exception:
         return None
 
@@ -364,14 +367,16 @@ def ingest_local_telemetry_jsonl(run_id: str, sandbox_dir: Path, existing_count:
             jsonl_path = alt_path
         else:
             return []
-    lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = read_text_sanitized(jsonl_path).splitlines()
     events: List[TelemetryEvent] = []
     for line in lines[existing_count:]:
         line = line.strip()
         if not line:
             continue
         try:
-            data = json.loads(line)
+            data = json_loads_sanitized(line)
+            if not isinstance(data, dict):
+                continue
             data["run_id"] = run_id
             events.append(TelemetryEvent.model_validate(data))
         except Exception:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import Field
+
+from app.utils.unicode import SanitizedBaseModel
 
 
-class VerificationCheck(BaseModel):
+class VerificationCheck(SanitizedBaseModel):
     """A deterministic verification check executed after an agent completes a task."""
 
     id: str = Field(..., description="Unique check ID (e.g. 'unit_tests', 'lint_check', 'diff_assertion')")
@@ -44,7 +46,7 @@ class VerificationCheck(BaseModel):
     timeout_seconds: int = Field(default=60, ge=5)
 
 
-class RubricDimension(BaseModel):
+class RubricDimension(SanitizedBaseModel):
     """A grading dimension for LLM-as-a-Judge and Human review."""
 
     id: str
@@ -53,7 +55,7 @@ class RubricDimension(BaseModel):
     weight: float = Field(default=1.0, ge=0.1)
 
 
-class TaskSpec(BaseModel):
+class TaskSpec(SanitizedBaseModel):
     """Specification for an executable evaluation task."""
 
     api_version: str = Field(default="harnessforge/v1")

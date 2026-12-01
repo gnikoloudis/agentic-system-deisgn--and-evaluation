@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -17,8 +16,18 @@ from app.schemas.evaluation import (
     RunRecordSchema,
     TelemetryEvent,
 )
+from app.utils.unicode import (
+    json_dumps_sanitized,
+    json_loads_sanitized,
+    sanitize_surrogates,
+    sanitize_unicode_data,
+)
 
 _db_lock = threading.RLock()
+
+
+def _opt_str(value: Optional[str]) -> Optional[str]:
+    return sanitize_surrogates(value) if value is not None else None
 
 
 def utc_now_iso() -> str:
@@ -113,24 +122,24 @@ def save_run(run: RunRecordSchema, blueprint_snapshot: Optional[Dict[str, Any]] 
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                run.id,
-                run.architecture_id,
-                run.architecture_name,
-                run.architecture_version,
-                run.task_id,
-                run.task_name,
-                run.harness,
-                run.mode,
-                run.status,
-                run.sandbox_path,
-                run.cli_command,
-                run.started_at,
-                run.completed_at,
-                run.git_diff,
-                json.dumps(run.changed_files),
+                sanitize_surrogates(run.id),
+                sanitize_surrogates(run.architecture_id),
+                sanitize_surrogates(run.architecture_name),
+                sanitize_surrogates(run.architecture_version),
+                sanitize_surrogates(run.task_id),
+                sanitize_surrogates(run.task_name),
+                sanitize_surrogates(run.harness),
+                sanitize_surrogates(run.mode),
+                sanitize_surrogates(run.status),
+                sanitize_surrogates(run.sandbox_path),
+                sanitize_surrogates(run.cli_command),
+                sanitize_surrogates(run.started_at),
+                _opt_str(run.completed_at),
+                sanitize_surrogates(run.git_diff),
+                json_dumps_sanitized(run.changed_files),
                 run.evaluation.model_dump_json() if run.evaluation else None,
-                json.dumps(blueprint_snapshot) if blueprint_snapshot else None,
-                run.error_message,
+                json_dumps_sanitized(blueprint_snapshot) if blueprint_snapshot else None,
+                _opt_str(run.error_message),
             ),
         )
 
@@ -163,25 +172,25 @@ def update_run_status(
 
 
 def _row_to_run(row: sqlite3.Row) -> RunRecordSchema:
-    eval_data = json.loads(row["evaluation_json"]) if row["evaluation_json"] else None
+    eval_data = json_loads_sanitized(row["evaluation_json"]) if row["evaluation_json"] else None
     return RunRecordSchema(
-        id=row["id"],
-        architecture_id=row["architecture_id"],
-        architecture_name=row["architecture_name"],
-        architecture_version=row["architecture_version"],
-        task_id=row["task_id"],
-        task_name=row["task_name"],
-        harness=row["harness"],
-        mode=row["mode"],
-        status=row["status"],
-        sandbox_path=row["sandbox_path"],
-        cli_command=row["cli_command"],
-        started_at=row["started_at"],
-        completed_at=row["completed_at"],
-        git_diff=row["git_diff"] or "",
-        changed_files=json.loads(row["changed_files_json"] or "[]"),
+        id=sanitize_surrogates(row["id"]),
+        architecture_id=sanitize_surrogates(row["architecture_id"]),
+        architecture_name=sanitize_surrogates(row["architecture_name"]),
+        architecture_version=sanitize_surrogates(row["architecture_version"]),
+        task_id=sanitize_surrogates(row["task_id"]),
+        task_name=sanitize_surrogates(row["task_name"]),
+        harness=sanitize_surrogates(row["harness"]),
+        mode=sanitize_surrogates(row["mode"]),
+        status=sanitize_surrogates(row["status"]),
+        sandbox_path=sanitize_surrogates(row["sandbox_path"]),
+        cli_command=sanitize_surrogates(row["cli_command"]),
+        started_at=sanitize_surrogates(row["started_at"]),
+        completed_at=_opt_str(row["completed_at"]),
+        git_diff=sanitize_surrogates(row["git_diff"] or ""),
+        changed_files=json_loads_sanitized(row["changed_files_json"] or "[]"),
         evaluation=EvaluationReport.model_validate(eval_data) if eval_data else None,
-        error_message=row["error_message"],
+        error_message=_opt_str(row["error_message"]),
     )
 
 
@@ -260,11 +269,23 @@ def cleanup_orphaned_running_runs() -> int:
 
 
 def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
+    clean_run_id = sanitize_surrogates(event.run_id)
+    clean_timestamp = sanitize_surrogates(event.timestamp)
+    clean_source = sanitize_surrogates(event.source)
+    clean_event_type = sanitize_surrogates(event.event_type)
+    clean_agent_id = sanitize_surrogates(event.agent_id)
+    clean_tool_name = _opt_str(event.tool_name)
+    clean_tool_input = sanitize_unicode_data(event.tool_input) if event.tool_input is not None else None
+    clean_tool_output = _opt_str(event.tool_output)
+    clean_status = sanitize_surrogates(event.status)
+    clean_message = _opt_str(event.message)
+    clean_metadata = sanitize_unicode_data(event.metadata) if isinstance(event.metadata, dict) else {}
+
     with get_conn() as conn:
-        step_idx = event.metadata.get("step_index") if isinstance(event.metadata, dict) else None
+        step_idx = clean_metadata.get("step_index") if isinstance(clean_metadata, dict) else None
 
         # Coalesce streaming AssistantMessage text_delta chunks belonging to the same step_index
-        if event.event_type == "AssistantMessage" and step_idx is not None:
+        if clean_event_type == "AssistantMessage" and step_idx is not None:
             existing = conn.execute(
                 """
                 SELECT id, message, metadata_json, input_tokens, output_tokens, cache_read_tokens, duration_ms, cost_usd
@@ -272,12 +293,12 @@ def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
                 WHERE run_id = ? AND event_type = 'AssistantMessage'
                 ORDER BY id DESC LIMIT 1
                 """,
-                (event.run_id,),
+                (clean_run_id,),
             ).fetchone()
             if existing:
-                ex_meta = json.loads(existing["metadata_json"] or "{}")
+                ex_meta = json_loads_sanitized(existing["metadata_json"] or "{}")
                 if ex_meta.get("step_index") == step_idx:
-                    merged_msg = (existing["message"] or "") + (event.message or "")
+                    merged_msg = sanitize_surrogates((existing["message"] or "") + (clean_message or ""))
                     in_tok = max(int(existing["input_tokens"] or 0), event.input_tokens)
                     out_tok = max(int(existing["output_tokens"] or 0), event.output_tokens)
                     cache_tok = max(int(existing["cache_read_tokens"] or 0), event.cache_read_tokens)
@@ -297,12 +318,17 @@ def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
                             cache_tok,
                             dur_ms,
                             cost,
-                            event.timestamp,
+                            clean_timestamp,
                             existing["id"],
                         ),
                     )
                     event.id = existing["id"]
+                    event.run_id = clean_run_id
+                    event.timestamp = clean_timestamp
                     event.message = merged_msg
+                    event.tool_output = clean_tool_output
+                    event.tool_input = clean_tool_input
+                    event.metadata = clean_metadata
                     event.input_tokens = in_tok
                     event.output_tokens = out_tok
                     event.cache_read_tokens = cache_tok
@@ -311,7 +337,7 @@ def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
                     return event
 
         # Deduplicate repeated PreToolUse / SubagentStart state ticks for the same (step_index, tool_name)
-        if event.event_type in ("PreToolUse", "SubagentStart") and step_idx is not None:
+        if clean_event_type in ("PreToolUse", "SubagentStart") and step_idx is not None:
             existing_tool = conn.execute(
                 """
                 SELECT id, message, metadata_json, tool_input_json
@@ -319,17 +345,22 @@ def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
                 WHERE run_id = ? AND event_type = ? AND tool_name = ?
                 ORDER BY id DESC LIMIT 1
                 """,
-                (event.run_id, event.event_type, event.tool_name),
+                (clean_run_id, clean_event_type, clean_tool_name),
             ).fetchone()
             if existing_tool:
-                ex_meta = json.loads(existing_tool["metadata_json"] or "{}")
+                ex_meta = json_loads_sanitized(existing_tool["metadata_json"] or "{}")
                 if ex_meta.get("step_index") == step_idx:
-                    new_msg = event.message or existing_tool["message"]
-                    new_input = (
-                        json.dumps(event.tool_input)
-                        if event.tool_input
-                        else existing_tool["tool_input_json"]
-                    )
+                    raw_msg = clean_message or existing_tool["message"]
+                    new_msg = _opt_str(raw_msg)
+                    if clean_tool_input:
+                        new_input: Optional[str] = json_dumps_sanitized(clean_tool_input)
+                    elif existing_tool["tool_input_json"]:
+                        try:
+                            new_input = json_dumps_sanitized(json_loads_sanitized(existing_tool["tool_input_json"]))
+                        except Exception:
+                            new_input = sanitize_surrogates(existing_tool["tool_input_json"])
+                    else:
+                        new_input = existing_tool["tool_input_json"]
                     conn.execute(
                         """
                         UPDATE telemetry_events
@@ -349,7 +380,12 @@ def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
                         ),
                     )
                     event.id = existing_tool["id"]
+                    event.run_id = clean_run_id
+                    event.timestamp = clean_timestamp
                     event.message = new_msg
+                    event.tool_input = clean_tool_input
+                    event.tool_output = clean_tool_output
+                    event.metadata = clean_metadata
                     return event
 
         cur = conn.execute(
@@ -362,26 +398,34 @@ def append_telemetry_event(event: TelemetryEvent) -> TelemetryEvent:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                event.run_id,
-                event.timestamp,
-                event.source,
-                event.event_type,
-                event.agent_id,
-                event.tool_name,
-                json.dumps(event.tool_input) if event.tool_input is not None else None,
-                event.tool_output,
-                event.status,
+                clean_run_id,
+                clean_timestamp,
+                clean_source,
+                clean_event_type,
+                clean_agent_id,
+                clean_tool_name,
+                json_dumps_sanitized(clean_tool_input) if clean_tool_input is not None else None,
+                clean_tool_output,
+                clean_status,
                 event.duration_ms,
                 event.input_tokens,
                 event.output_tokens,
                 event.cache_read_tokens,
                 event.cache_write_tokens,
                 event.cost_usd,
-                event.message,
-                json.dumps(event.metadata),
+                clean_message,
+                json_dumps_sanitized(clean_metadata),
             ),
         )
         event.id = cur.lastrowid
+        event.run_id = clean_run_id
+        event.timestamp = clean_timestamp
+        event.agent_id = clean_agent_id
+        event.tool_name = clean_tool_name
+        event.tool_input = clean_tool_input
+        event.tool_output = clean_tool_output
+        event.message = clean_message
+        event.metadata = clean_metadata
         return event
 
 
@@ -389,30 +433,30 @@ def list_telemetry_events(run_id: str) -> List[TelemetryEvent]:
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM telemetry_events WHERE run_id = ? ORDER BY id ASC",
-            (run_id,),
+            (sanitize_surrogates(run_id),),
         ).fetchall()
         events: List[TelemetryEvent] = []
         for r in rows:
             events.append(
                 TelemetryEvent(
                     id=r["id"],
-                    run_id=r["run_id"],
-                    timestamp=r["timestamp"],
-                    source=r["source"],
-                    event_type=r["event_type"],
-                    agent_id=r["agent_id"],
-                    tool_name=r["tool_name"],
-                    tool_input=json.loads(r["tool_input_json"]) if r["tool_input_json"] else None,
-                    tool_output=r["tool_output"],
-                    status=r["status"],
+                    run_id=sanitize_surrogates(r["run_id"]),
+                    timestamp=sanitize_surrogates(r["timestamp"]),
+                    source=sanitize_surrogates(r["source"]),
+                    event_type=sanitize_surrogates(r["event_type"]),
+                    agent_id=sanitize_surrogates(r["agent_id"]),
+                    tool_name=_opt_str(r["tool_name"]),
+                    tool_input=json_loads_sanitized(r["tool_input_json"]) if r["tool_input_json"] else None,
+                    tool_output=_opt_str(r["tool_output"]),
+                    status=sanitize_surrogates(r["status"]),
                     duration_ms=r["duration_ms"] or 0.0,
                     input_tokens=r["input_tokens"] or 0,
                     output_tokens=r["output_tokens"] or 0,
                     cache_read_tokens=r["cache_read_tokens"] or 0,
                     cache_write_tokens=r["cache_write_tokens"] or 0,
                     cost_usd=r["cost_usd"] or 0.0,
-                    message=r["message"],
-                    metadata=json.loads(r["metadata_json"] or "{}"),
+                    message=_opt_str(r["message"]),
+                    metadata=json_loads_sanitized(r["metadata_json"] or "{}"),
                 )
             )
         return events
@@ -426,9 +470,9 @@ def save_advisor_suggestion(suggestion: AdvisorSuggestion) -> None:
             VALUES (?, ?, ?, ?)
             """,
             (
-                suggestion.run_id,
-                suggestion.architecture_id,
-                suggestion.generated_at,
+                sanitize_surrogates(suggestion.run_id),
+                sanitize_surrogates(suggestion.architecture_id),
+                sanitize_surrogates(suggestion.generated_at),
                 suggestion.model_dump_json(),
             ),
         )
@@ -438,8 +482,8 @@ def get_latest_advisor_suggestion(run_id: str) -> Optional[AdvisorSuggestion]:
     with get_conn() as conn:
         row = conn.execute(
             "SELECT payload_json FROM advisor_suggestions WHERE run_id = ? ORDER BY id DESC LIMIT 1",
-            (run_id,),
+            (sanitize_surrogates(run_id),),
         ).fetchone()
         if not row:
             return None
-        return AdvisorSuggestion.model_validate_json(row["payload_json"])
+        return AdvisorSuggestion.model_validate(json_loads_sanitized(row["payload_json"]))

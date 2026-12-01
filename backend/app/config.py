@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Dict, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import Field
+
+from app.utils.unicode import SanitizedBaseModel, json_loads_sanitized, read_text_sanitized
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -19,7 +20,7 @@ DB_PATH = DATA_DIR / "harnessforge.db"
 APP_CONFIG_PATH = DATA_DIR / "app_config.json"
 
 
-class TokenPriceRate(BaseModel):
+class TokenPriceRate(SanitizedBaseModel):
     """Token cost rates in USD per 1,000,000 tokens."""
 
     input_per_1m: float = Field(default=3.0, ge=0.0)
@@ -61,14 +62,14 @@ def build_default_provider_pricing() -> Dict[str, Dict[str, TokenPriceRate]]:
     }
 
 
-class TokenPricingConfig(BaseModel):
+class TokenPricingConfig(SanitizedBaseModel):
     """Configurable token pricing per LLM provider & tier, plus optional per-model ID overrides."""
 
     providers: Dict[str, Dict[str, TokenPriceRate]] = Field(default_factory=build_default_provider_pricing)
     model_overrides: Dict[str, TokenPriceRate] = Field(default_factory=dict)
 
 
-class AppUserConfig(BaseModel):
+class AppUserConfig(SanitizedBaseModel):
     """User-configurable application settings persisted to .harness-data/app_config.json."""
 
     target_harness: Literal["claude_code", "antigravity", "opencode"] = Field(
@@ -87,7 +88,7 @@ def get_app_config() -> AppUserConfig:
     ensure_directories()
     if APP_CONFIG_PATH.exists():
         try:
-            raw = json.loads(APP_CONFIG_PATH.read_text(encoding="utf-8"))
+            raw = json_loads_sanitized(read_text_sanitized(APP_CONFIG_PATH))
             cfg = AppUserConfig.model_validate(raw)
             # Ensure built-in providers always exist even if older config omitted one
             defaults = build_default_provider_pricing()
@@ -119,7 +120,7 @@ def reset_app_token_pricing() -> AppUserConfig:
     return save_app_config(cfg)
 
 
-class JudgeProviderConfig(BaseModel):
+class JudgeProviderConfig(SanitizedBaseModel):
     """Configuration for LLM-as-a-Judge and AI Architecture Advisor."""
 
     mode: Literal["harness_cli", "api_key", "heuristic_fallback"] = Field(
@@ -148,7 +149,7 @@ class JudgeProviderConfig(BaseModel):
     )
 
 
-class AppSettings(BaseModel):
+class AppSettings(SanitizedBaseModel):
     """Runtime settings for HarnessForge server and CLI."""
 
     host: str = "127.0.0.1"

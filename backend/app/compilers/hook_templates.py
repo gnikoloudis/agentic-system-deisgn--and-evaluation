@@ -6,6 +6,7 @@ import json
 from typing import List
 
 from app.schemas.blueprint import AgentArchitecture, CompiledFile, HarnessType
+from app.utils.unicode import json_dumps_sanitized
 
 
 def generate_harness_eval_files(
@@ -83,6 +84,29 @@ TELEMETRY_LOG = ROOT_EVAL_DIR / "telemetry.jsonl" if ROOT_EVAL_DIR.exists() else
 WRITE_TOOL_PATTERNS = re.compile(r"^(Write|Edit|MultiEdit|CreateFile|write_file|edit_file|patch)$", re.IGNORECASE)
 SHELL_TOOL_PATTERNS = re.compile(r"^(Bash|run_command|shell|terminal|exec)$", re.IGNORECASE)
 SUBAGENT_TOOL_PATTERNS = re.compile(r"^(Task|Agent|invoke_subagent|subagent|dispatch_agent)$", re.IGNORECASE)
+_SURROGATE_RE = re.compile(r"[\\ud800-\\udfff]")
+
+
+def _sanitize_surrogates(value: str) -> str:
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return _SURROGATE_RE.sub("\\ufffd", value)
+
+
+def _sanitize_data(obj):
+    if isinstance(obj, str):
+        return _sanitize_surrogates(obj)
+    if isinstance(obj, dict):
+        return {_sanitize_data(k): _sanitize_data(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_data(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_data(v) for v in obj)
+    if isinstance(obj, set):
+        return {_sanitize_data(v) for v in obj}
+    return obj
 
 
 def utc_now() -> str:
@@ -92,7 +116,10 @@ def utc_now() -> str:
 def load_json(path: Path, default: dict) -> dict:
     try:
         if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+            raw = _sanitize_surrogates(path.read_text(encoding="utf-8", errors="replace"))
+            data = _sanitize_data(json.loads(raw))
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     return default
@@ -100,20 +127,23 @@ def load_json(path: Path, default: dict) -> dict:
 
 def save_json(path: Path, payload: dict) -> None:
     try:
+        clean_payload = _sanitize_data(payload)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        serialized = json.dumps(clean_payload, indent=2)
+        path.write_text(serialized, encoding="utf-8", errors="replace")
         if path != EVAL_DIR / "state.json" and EVAL_DIR.exists():
-            (EVAL_DIR / "state.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            (EVAL_DIR / "state.json").write_text(serialized, encoding="utf-8", errors="replace")
     except Exception:
         pass
 
 
 def emit_telemetry(config: dict, event_payload: dict) -> None:
     """Append event to local JSONL and fire-and-forget POST to HarnessForge server."""
+    clean_payload = _sanitize_data(event_payload)
     try:
         TELEMETRY_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with TELEMETRY_LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event_payload) + "\\n")
+        with TELEMETRY_LOG.open("a", encoding="utf-8", errors="replace") as f:
+            f.write(json.dumps(clean_payload) + "\\n")
     except Exception:
         pass
 
@@ -126,7 +156,7 @@ def emit_telemetry(config: dict, event_payload: dict) -> None:
     try:
         req = urllib.request.Request(
             url,
-            data=json.dumps(event_payload).encode("utf-8"),
+            data=json.dumps(clean_payload).encode("utf-8", errors="replace"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -208,9 +238,13 @@ def main() -> int:
     stdin_data = {}
     if not sys.stdin.isatty():
         try:
-            raw_in = sys.stdin.read().strip() if os.environ.get("HARNESS_READ_STDIN") != "0" else ""
+            if hasattr(sys.stdin, "reconfigure"):
+                sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+            raw_in = _sanitize_surrogates(sys.stdin.read().strip()) if os.environ.get("HARNESS_READ_STDIN") != "0" else ""
             if raw_in:
-                stdin_data = json.loads(raw_in)
+                loaded_in = _sanitize_data(json.loads(raw_in))
+                if isinstance(loaded_in, dict):
+                    stdin_data = loaded_in
         except Exception:
             stdin_data = {}
 
@@ -565,12 +599,12 @@ if __name__ == "__main__":
     return [
         CompiledFile(
             relative_path=".harness-eval/topology_config.json",
-            content=json.dumps(topology_config, indent=2),
+            content=json_dumps_sanitized(topology_config, indent=2),
             description="Compiled topology state machine, permissions, and telemetry endpoint config",
         ),
         CompiledFile(
             relative_path=".harness-eval/state.json",
-            content=json.dumps(initial_state, indent=2),
+            content=json_dumps_sanitized(initial_state, indent=2),
             description="Initial runtime state for tracking active node, visited subagents, and loop counters",
         ),
         CompiledFile(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -19,6 +18,7 @@ from app.schemas.evaluation import (
     VerifierCheckResult,
 )
 from app.schemas.task import TaskSpec
+from app.utils.unicode import json_dumps_sanitized, json_loads_sanitized, sanitize_surrogates
 
 
 def _build_judge_prompt(
@@ -32,7 +32,7 @@ def _build_judge_prompt(
         f"- {v.name} ({v.type}): {'PASSED' if v.passed else 'FAILED'} — {v.output[:200]}"
         for v in verifiers
     )
-    rubric_json = json.dumps([r.model_dump() for r in task.rubric], indent=2)
+    rubric_json = json_dumps_sanitized([r.model_dump() for r in task.rubric], indent=2)
     return (
         "You are an expert Agentic Architecture Judge evaluating a coding harness execution.\n\n"
         f"## Architecture: {blueprint.metadata.name} ({blueprint.metadata.id})\n"
@@ -72,12 +72,19 @@ def _try_invoke_llm_json(prompt: str) -> Optional[Tuple[dict, str, str]]:
                     cmd = [resolved, "run", prompt]
                 else:
                     cmd = [resolved, "-p", prompt, "--output-format", "text"]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, encoding="utf-8")
-                if proc.returncode == 0 and "{" in proc.stdout:
-                    raw = proc.stdout
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                if proc.returncode == 0 and "{" in (proc.stdout or ""):
+                    raw = sanitize_surrogates(proc.stdout)
                     start, end = raw.find("{"), raw.rfind("}")
                     if start != -1 and end != -1:
-                        return json.loads(raw[start : end + 1]), f"harness_cli:{cfg.harness_cli}", cfg.model
+                        return json_loads_sanitized(raw[start : end + 1]), f"harness_cli:{cfg.harness_cli}", cfg.model
             except Exception:
                 pass
 
@@ -101,10 +108,10 @@ def _try_invoke_llm_json(prompt: str) -> Optional[Tuple[dict, str, str]]:
                     timeout=30.0,
                 )
                 if resp.status_code == 200:
-                    text = resp.json()["content"][0]["text"]
+                    text = sanitize_surrogates(resp.json()["content"][0]["text"])
                     s, e = text.find("{"), text.rfind("}")
                     if s != -1 and e != -1:
-                        return json.loads(text[s : e + 1]), "api_key:anthropic", cfg.model
+                        return json_loads_sanitized(text[s : e + 1]), "api_key:anthropic", cfg.model
             else:
                 base = (cfg.base_url or "https://api.openai.com/v1").rstrip("/")
                 resp = httpx.post(
@@ -118,8 +125,8 @@ def _try_invoke_llm_json(prompt: str) -> Optional[Tuple[dict, str, str]]:
                     timeout=30.0,
                 )
                 if resp.status_code == 200:
-                    text = resp.json()["choices"][0]["message"]["content"]
-                    return json.loads(text), f"api_key:{cfg.api_provider}", cfg.model
+                    text = sanitize_surrogates(resp.json()["choices"][0]["message"]["content"])
+                    return json_loads_sanitized(text), f"api_key:{cfg.api_provider}", cfg.model
         except Exception:
             pass
 

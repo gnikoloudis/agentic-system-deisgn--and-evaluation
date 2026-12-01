@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import shutil
 import subprocess
@@ -46,6 +45,7 @@ from app.schemas.evaluation import (
     TelemetryEvent,
 )
 from app.schemas.task import TaskSpec
+from app.utils.unicode import json_dumps_sanitized, sanitize_surrogates
 
 
 class TelemetryEventBus:
@@ -460,15 +460,17 @@ def _invoke_sandbox_hook(sandbox_dir: Path, event_name: str, payload: dict) -> T
         proc = subprocess.run(
             [sys.executable, str(hook_script), event_name],
             cwd=str(sandbox_dir),
-            input=json.dumps(payload),
+            input=json_dumps_sanitized(payload),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             env=env,
         )
-        return proc.returncode, (proc.stderr or proc.stdout or "").strip()
+        return proc.returncode, sanitize_surrogates((proc.stderr or proc.stdout or "").strip())
     except Exception as exc:
-        return 0, str(exc)
+        return 0, sanitize_surrogates(str(exc))
 
 
 def _apply_task_reference_solution(task_id: str, sandbox_dir: Path, quality_tier: str = "high") -> None:
@@ -1025,6 +1027,8 @@ async def _run_architecture_simulation(
             cwd=str(sandbox_dir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         event_bus.publish(
             TelemetryEvent(
@@ -1035,7 +1039,7 @@ async def _run_architecture_simulation(
                 agent_id=blueprint.orchestrator.id,
                 tool_name="Bash",
                 tool_input={"command": "pytest -q"},
-                tool_output=(pytest_proc.stdout or pytest_proc.stderr)[:600],
+                tool_output=sanitize_surrogates(pytest_proc.stdout or pytest_proc.stderr or "")[:600],
                 status="ok" if pytest_proc.returncode == 0 else "error",
                 duration_ms=650.0,
                 input_tokens=720,
@@ -1130,6 +1134,8 @@ async def _run_architecture_simulation(
                     cwd=str(sandbox_dir),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 in_sa = int(620 * sa_tok_mult)
                 out_sa = int(180 * sa_tok_mult)
@@ -1142,7 +1148,7 @@ async def _run_architecture_simulation(
                         agent_id=sa.id,
                         tool_name="Bash",
                         tool_input={"command": "pytest -v", "model": sa_resolved_model},
-                        tool_output=(pytest_proc.stdout or pytest_proc.stderr)[:700],
+                        tool_output=sanitize_surrogates(pytest_proc.stdout or pytest_proc.stderr or "")[:700],
                         status="ok" if pytest_proc.returncode == 0 else "error",
                         duration_ms=round(590.0 * sa_lat_mult, 1),
                         input_tokens=in_sa,
@@ -1285,7 +1291,7 @@ async def _execute_headless_or_simulated_run(
 
                 def _drain_stderr() -> None:
                     for err_line in proc.stderr:  # type: ignore[union-attr]
-                        clean_err = err_line.strip()
+                        clean_err = sanitize_surrogates(err_line.strip())
                         if clean_err:
                             stderr_lines.append(clean_err)
 
@@ -1294,7 +1300,7 @@ async def _execute_headless_or_simulated_run(
 
                 try:
                     for raw_line in proc.stdout:
-                        decoded = raw_line.strip()
+                        decoded = sanitize_surrogates(raw_line.strip())
                         if not decoded:
                             continue
                         parsed_ev = parse_stream_json_line(run_id, harness, decoded, blueprint.orchestrator.id)
@@ -1329,7 +1335,7 @@ async def _execute_headless_or_simulated_run(
             return_code = await asyncio.to_thread(_run_cli_subprocess)
 
             if return_code != 0 and stderr_lines:
-                err_summary = " | ".join(stderr_lines[-5:])[:800]
+                err_summary = sanitize_surrogates(" | ".join(stderr_lines[-5:])[:800])
                 event_bus.publish(
                     TelemetryEvent(
                         run_id=run_id,
@@ -1623,7 +1629,7 @@ def format_run_plain_text_log(run_id: str) -> str:
     if run.error_message:
         lines.append(f"[ERROR] {run.error_message}")
 
-    log_text = "\n".join(lines)
+    log_text = sanitize_surrogates("\n".join(lines))
     try:
         sandbox_dir = Path(run.sandbox_path)
         if sandbox_dir.exists():

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from typing import List
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
 
 from app.config import JudgeProviderConfig, settings
 from app.db.database import (
@@ -27,16 +26,17 @@ from app.schemas.evaluation import (
     EvaluationReport,
     HumanGradeRequest,
 )
+from app.utils.unicode import SanitizedBaseModel
 
 
 router = APIRouter(prefix="/api/evaluations", tags=["evaluations"])
 
 
-class CompareRunsRequest(BaseModel):
+class CompareRunsRequest(SanitizedBaseModel):
     run_ids: List[str]
 
 
-class ApplyAdvisorPatchRequest(BaseModel):
+class ApplyAdvisorPatchRequest(SanitizedBaseModel):
     save_as_new_id: str | None = None
 
 

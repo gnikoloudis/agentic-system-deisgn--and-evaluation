@@ -52,6 +52,7 @@ from app.schemas.blueprint import (
 )
 from app.schemas.evaluation import RunMode
 from app.schemas.task import RubricDimension, TaskSpec, VerificationCheck
+from app.utils.unicode import json_loads_sanitized
 
 # Initialize FastMCP Server
 mcp_server = FastMCP(
@@ -633,7 +634,7 @@ def create_benchmark_task(
     raw_verifiers: List[Dict[str, Any]] = []
     if verifiers_json.strip():
         try:
-            raw_verifiers = json.loads(verifiers_json)
+            raw_verifiers = json_loads_sanitized(verifiers_json)
         except Exception as exc:
             return json.dumps({"status": "error", "message": f"Invalid verifiers_json: {exc}"})
 
@@ -661,7 +662,7 @@ def create_benchmark_task(
     raw_rubrics: List[Dict[str, Any]] = []
     if rubric_dimensions_json.strip():
         try:
-            raw_rubrics = json.loads(rubric_dimensions_json)
+            raw_rubrics = json_loads_sanitized(rubric_dimensions_json)
         except Exception:
             pass
 

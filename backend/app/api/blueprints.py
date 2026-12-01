@@ -6,7 +6,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
 
 from app.compilers import compile_architecture, deploy_compiled_files
 from app.config import ROOT_DIR, settings
@@ -23,24 +22,25 @@ from app.db.storage import (
 )
 from app.schemas.blueprint import AgentArchitecture, CompilationResult, HarnessType
 from app.schemas.evaluation import RunRecordSchema
+from app.utils.unicode import SanitizedBaseModel
 
 
 router = APIRouter(prefix="/api/blueprints", tags=["blueprints"])
 
 
-class BlueprintWithYamlResponse(BaseModel):
+class BlueprintWithYamlResponse(SanitizedBaseModel):
     blueprint: AgentArchitecture
     raw_yaml: str
     file_path: str
 
 
-class SaveBlueprintRequest(BaseModel):
+class SaveBlueprintRequest(SanitizedBaseModel):
     blueprint: Optional[AgentArchitecture] = None
     raw_yaml: Optional[str] = None
     previous_id: Optional[str] = None
 
 
-class ExportToDirectoryRequest(BaseModel):
+class ExportToDirectoryRequest(SanitizedBaseModel):
     harness: HarnessType
     target_directory: str
     docs_directory: Optional[str] = None
@@ -100,7 +100,7 @@ def api_save_blueprint(req: SaveBlueprintRequest) -> BlueprintWithYamlResponse:
         raise HTTPException(status_code=400, detail=f"Invalid architecture blueprint: {exc}") from exc
 
 
-class InspectSkillDirRequest(BaseModel):
+class InspectSkillDirRequest(SanitizedBaseModel):
     source_dir: str
 
 
@@ -138,7 +138,7 @@ def api_delete_blueprint(architecture_id: str) -> Dict[str, Any]:
     return {"deleted": True, "id": architecture_id}
 
 
-class InlineCompilePreviewRequest(BaseModel):
+class InlineCompilePreviewRequest(SanitizedBaseModel):
     blueprint: AgentArchitecture
     harness: HarnessType
 

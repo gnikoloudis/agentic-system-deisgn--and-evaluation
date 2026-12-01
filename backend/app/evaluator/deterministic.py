@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -14,6 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 from app.schemas.evaluation import VerifierCheckResult
 from app.schemas.task import VerificationCheck
+from app.utils.unicode import json_loads_sanitized, read_text_sanitized, sanitize_surrogates
 
 
 def find_project_python(project_dir: Path) -> Optional[Path]:
@@ -68,9 +68,25 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
         if not venv_py.exists():
             uv_bin = shutil.which("uv")
             if uv_bin:
-                subprocess.run([uv_bin, "venv", str(venv_dir)], cwd=str(py_root), capture_output=True, text=True, timeout=60)
+                subprocess.run(
+                    [uv_bin, "venv", str(venv_dir)],
+                    cwd=str(py_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
             else:
-                subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], cwd=str(py_root), capture_output=True, text=True, timeout=90)
+                subprocess.run(
+                    [sys.executable, "-m", "venv", str(venv_dir)],
+                    cwd=str(py_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                )
             if venv_py.exists():
                 notes.append(f"Created virtual environment at {venv_dir.name}")
 
@@ -88,6 +104,8 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=180,
                 )
                 if res.returncode != 0:
@@ -97,6 +115,8 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
                         env=env,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=180,
                     )
             else:
@@ -106,6 +126,8 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=180,
                 )
                 if res.returncode != 0:
@@ -115,6 +137,8 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
                         env=env,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=180,
                     )
             notes.append("Installed dependencies from pyproject.toml")
@@ -126,6 +150,8 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=180,
                 )
             else:
@@ -135,6 +161,8 @@ def bootstrap_project_python_env(project_dir: Path) -> Tuple[Optional[Path], str
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=180,
                 )
             notes.append("Installed dependencies from requirements.txt")
@@ -197,7 +225,7 @@ def synthesize_project_verifiers(project_dir: Path) -> List[VerificationCheck]:
         pkg_path = project_dir / pkg_rel
         if pkg_path.exists():
             try:
-                pkg_data = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+                pkg_data = json_loads_sanitized(read_text_sanitized(pkg_path))
                 scripts = pkg_data.get("scripts") or {}
                 pkg_dir = pkg_path.parent
                 if "build" in scripts and (pkg_dir / "node_modules").is_dir():
@@ -272,6 +300,7 @@ def run_deterministic_verifiers(
     if not verifiers:
         return [], 100.0, True
 
+    git_diff = sanitize_surrogates(git_diff)
     results: List[VerifierCheckResult] = []
     total_weight = 0.0
     earned_weight = 0.0
@@ -330,7 +359,7 @@ def run_deterministic_verifiers(
                 cmd_str = check.command or ("pytest -v" if check.type == "pytest_pass" else "echo ok")
                 proj_py = find_project_python(sandbox_dir)
                 proc = _run_cmd_in_project(cmd_str, check.timeout_seconds, proj_py)
-                combined_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                combined_out = sanitize_surrogates(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip())
 
                 # Auto-bootstrap project .venv once if a Python/pytest check fails due to missing modules
                 is_py_cmd = cmd_str.strip().startswith(("pytest", "python ", "python3 "))
@@ -344,8 +373,8 @@ def run_deterministic_verifiers(
                     new_py, setup_note = bootstrap_project_python_env(sandbox_dir)
                     if new_py:
                         proc = _run_cmd_in_project(cmd_str, check.timeout_seconds, new_py)
-                        retry_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-                        combined_out = f"[Auto-Setup: {setup_note}]\n{retry_out}".strip()
+                        retry_out = sanitize_surrogates(((proc.stdout or "") + "\n" + (proc.stderr or "")).strip())
+                        combined_out = sanitize_surrogates(f"[Auto-Setup: {setup_note}]\n{retry_out}".strip())
 
                 exit_code = proc.returncode
                 passed = proc.returncode == 0
@@ -362,7 +391,7 @@ def run_deterministic_verifiers(
                     passed = False
                     output = f"Target file '{check.target_path}' does not exist"
                 else:
-                    content = target.read_text(encoding="utf-8", errors="replace")
+                    content = read_text_sanitized(target)
                     found = bool(re.search(check.pattern or "", content, re.MULTILINE))
                     passed = found if check.type == "file_contains_regex" else (not found)
                     output = (
@@ -392,7 +421,7 @@ def run_deterministic_verifiers(
                     passed = False
                     output = f"Target document '{check.target_path}' does not exist"
                 else:
-                    content = target.read_text(encoding="utf-8", errors="replace")
+                    content = read_text_sanitized(target)
                     content_lower = content.lower()
                     required_sections = [
                         s.strip() for s in (check.pattern or "").split(",") if s.strip()
@@ -412,7 +441,7 @@ def run_deterministic_verifiers(
                     passed = False
                     output = f"User Story specification '{target.name}' does not exist"
                 else:
-                    content = target.read_text(encoding="utf-8", errors="replace")
+                    content = read_text_sanitized(target)
                     # Strip markdown bold/italic/code/blockquote/bullet markers so multi-line formatted stories & Gherkin match cleanly
                     clean_md = re.sub(r"[\*_`>]", "", content)
                     # 1. Connextra role-feature-benefit format ("As a ... I want ... So that ...", single-line or multi-line)
@@ -469,7 +498,7 @@ def run_deterministic_verifiers(
                     passed = False
                     output = f"Workflow document '{target.name}' does not exist"
                 else:
-                    content = target.read_text(encoding="utf-8", errors="replace")
+                    content = read_text_sanitized(target)
                     blocks = re.findall(r"```mermaid\s+([\s\S]+?)```", content)
                     valid_headers = ("flowchart", "graph", "sequencediagram", "statediagram", "erdiagram")
                     valid_blocks = [

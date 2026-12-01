@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
+
+from app.utils.unicode import SanitizedBaseModel, sanitize_unicode_data
 
 
 HarnessType = Literal["claude_code", "antigravity", "opencode"]
 
 
-class BlueprintMetadata(BaseModel):
+class BlueprintMetadata(SanitizedBaseModel):
     id: str = Field(..., description="Unique slug identifier for the architecture blueprint")
     name: str = Field(..., description="Human-readable architecture title")
     version: str = Field(default="1.0.0", description="Semantic version string")
@@ -19,7 +21,7 @@ class BlueprintMetadata(BaseModel):
     author: str = Field(default="HarnessForge User")
 
 
-class AgentPermissions(BaseModel):
+class AgentPermissions(SanitizedBaseModel):
     allow_shell: bool = Field(default=True, description="Whether shell/bash execution is allowed")
     allow_write: bool = Field(default=True, description="Whether file creation/editing is allowed")
     allow_network: bool = Field(default=False, description="Whether external web/network requests are allowed")
@@ -33,14 +35,14 @@ class AgentPermissions(BaseModel):
     )
 
 
-class ExecutionBudgets(BaseModel):
+class ExecutionBudgets(SanitizedBaseModel):
     max_turns: int = Field(default=40, ge=1, le=500)
     max_cost_usd: float = Field(default=2.50, ge=0.01)
     timeout_seconds: int = Field(default=600, ge=10)
     context_compaction_threshold_pct: int = Field(default=80, ge=20, le=99)
 
 
-class OrchestratorSpec(BaseModel):
+class OrchestratorSpec(SanitizedBaseModel):
     id: str = Field(default="root_orchestrator")
     name: str = Field(default="Lead Orchestrator")
     role: str = Field(default="Root coordinator and task router")
@@ -66,7 +68,7 @@ class OrchestratorSpec(BaseModel):
     budgets: ExecutionBudgets = Field(default_factory=ExecutionBudgets)
 
 
-class SubagentSpec(BaseModel):
+class SubagentSpec(SanitizedBaseModel):
     id: str = Field(..., description="Subagent identifier (used in filename & invocation)")
     name: str = Field(..., description="Display name of the subagent")
     role: str = Field(..., description="Short role description used by orchestrator to route tasks")
@@ -90,7 +92,7 @@ class SubagentSpec(BaseModel):
     max_turns: int = Field(default=20, ge=1, le=200)
 
 
-class SkillSpec(BaseModel):
+class SkillSpec(SanitizedBaseModel):
     id: str = Field(..., description="Skill or slash command slug")
     name: str = Field(..., description="Human-readable skill name")
     description: str = Field(..., description="When the agent should invoke or apply this skill")
@@ -105,7 +107,7 @@ class SkillSpec(BaseModel):
     )
 
 
-class CommandSpec(BaseModel):
+class CommandSpec(SanitizedBaseModel):
     id: str = Field(..., description="Slash command slug without leading slash (e.g. 'build-ui-epic')")
     description: str = Field(..., description="Short description displayed in the command list")
     prompt: str = Field(..., description="Prompt or instructions executed when the user invokes /<id>")
@@ -115,7 +117,7 @@ class CommandSpec(BaseModel):
     )
 
 
-class HookSpec(BaseModel):
+class HookSpec(SanitizedBaseModel):
     id: str = Field(..., description="Unique hook rule ID")
     event: Literal["PreToolUse", "PostToolUse", "SubagentStop", "Stop", "UserPromptSubmit"] = Field(
         default="PreToolUse"
@@ -139,7 +141,7 @@ class HookSpec(BaseModel):
     )
 
 
-class MCPServerSpec(BaseModel):
+class MCPServerSpec(SanitizedBaseModel):
     id: str = Field(..., description="MCP server name")
     description: str = Field(default="", description="What tools or external systems this MCP server exposes")
     transport: Literal["stdio", "sse", "http"] = Field(default="stdio")
@@ -151,7 +153,7 @@ class MCPServerSpec(BaseModel):
     env: Dict[str, str] = Field(default_factory=dict)
 
 
-class TopologyEdge(BaseModel):
+class TopologyEdge(SanitizedBaseModel):
     id: str = Field(..., description="Unique edge ID")
     source: str = Field(..., description="Source node ID (orchestrator, subagent, skill)")
     target: str = Field(..., description="Target node ID (subagent, skill, hook, mcp)")
@@ -172,7 +174,7 @@ class TopologyEdge(BaseModel):
     )
 
 
-class TopologySpec(BaseModel):
+class TopologySpec(SanitizedBaseModel):
     pattern: Literal[
         "solo",
         "sequential-pipeline",
@@ -189,16 +191,16 @@ class TopologySpec(BaseModel):
     edges: List[TopologyEdge] = Field(default_factory=list)
 
 
-class NodePosition(BaseModel):
+class NodePosition(SanitizedBaseModel):
     x: float = 0.0
     y: float = 0.0
 
 
-class VisualLayout(BaseModel):
+class VisualLayout(SanitizedBaseModel):
     nodes: Dict[str, NodePosition] = Field(default_factory=dict)
 
 
-class AgentArchitecture(BaseModel):
+class AgentArchitecture(SanitizedBaseModel):
     """Root declarative specification for an Agentic Architecture Blueprint."""
 
     api_version: str = Field(default="harnessforge/v1")
@@ -217,6 +219,7 @@ class AgentArchitecture(BaseModel):
     @classmethod
     def normalize_inline_agent_mcp_blocks(cls, data: Any) -> Any:
         """Hoist inline MCP dicts from orchestrator/subagent `mcp_servers` into top-level `mcp_servers`."""
+        data = sanitize_unicode_data(data)
         if not isinstance(data, dict):
             return data
 
@@ -445,7 +448,7 @@ class AgentArchitecture(BaseModel):
         return sorted([sk for sk in self.skills if sk.id in bound_ids], key=lambda sk: sk.id.lower())
 
 
-class CompiledFile(BaseModel):
+class CompiledFile(SanitizedBaseModel):
     """A single native harness configuration or hook script file generated by a HarnessAdapter."""
 
     relative_path: str
@@ -454,7 +457,7 @@ class CompiledFile(BaseModel):
     executable: bool = False
 
 
-class CompilationResult(BaseModel):
+class CompilationResult(SanitizedBaseModel):
     """Complete compiled output for a target harness."""
 
     architecture_id: str

@@ -13,6 +13,7 @@ from typing import Any, List, Optional, Tuple
 from app.compilers import deploy_compiled_files
 from app.config import ROOT_DIR, WORKSPACES_DIR, ensure_directories
 from app.schemas.blueprint import CompilationResult
+from app.utils.unicode import read_text_sanitized, sanitize_surrogates
 
 
 HARNESS_GENERATED_EXCLUDES = [
@@ -102,7 +103,7 @@ def _resolve_worktree_parent_repo(sandbox_dir: Path) -> Optional[Path]:
     if not dot_git.is_file():
         return None
     try:
-        content = dot_git.read_text(encoding="utf-8", errors="replace")
+        content = read_text_sanitized(dot_git)
     except OSError:
         return None
 
@@ -122,7 +123,7 @@ def _resolve_worktree_parent_repo(sandbox_dir: Path) -> Optional[Path]:
     commondir_file = gitdir / "commondir"
     if commondir_file.is_file():
         try:
-            commondir_text = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            commondir_text = read_text_sanitized(commondir_file).strip()
             if commondir_text:
                 cm_cand = Path(commondir_text)
                 common_git_dir = (
@@ -210,7 +211,7 @@ def create_isolated_sandbox(
             git_dir = (sandbox_dir / git_dir).resolve()
         info_exclude = git_dir / "info" / "exclude"
         info_exclude.parent.mkdir(parents=True, exist_ok=True)
-        existing = info_exclude.read_text(encoding="utf-8") if info_exclude.exists() else ""
+        existing = read_text_sanitized(info_exclude) if info_exclude.exists() else ""
         extra_lines = "\n".join(HARNESS_GENERATED_EXCLUDES)
         info_exclude.write_text(existing.rstrip() + "\n" + extra_lines + "\n", encoding="utf-8")
 
@@ -232,11 +233,11 @@ def extract_sandbox_git_diff(sandbox_dir: Path) -> Tuple[str, List[str]]:
     excluded_prefixes = tuple(e.rstrip("/") for e in HARNESS_GENERATED_EXCLUDES)
     changed_files: List[str] = []
     for line in (name_res.stdout or "").splitlines():
-        clean = line.strip().replace("\\", "/")
+        clean = sanitize_surrogates(line.strip().replace("\\", "/"))
         if not clean:
             continue
         if any(clean == pref or clean.startswith(pref + "/") for pref in excluded_prefixes):
             continue
         changed_files.append(clean)
 
-    return (diff_res.stdout or "").strip(), changed_files
+    return sanitize_surrogates((diff_res.stdout or "").strip()), changed_files

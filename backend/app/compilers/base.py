@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Union
-import yaml
 
 from app.config import DATA_DIR, ROOT_DIR, ensure_directories, settings
 from app.schemas.blueprint import (
@@ -22,6 +20,14 @@ from app.schemas.blueprint import (
     OrchestratorSpec,
     SkillSpec,
     SubagentSpec,
+)
+from app.utils.unicode import (
+    json_dumps_sanitized,
+    json_loads_sanitized,
+    read_text_sanitized,
+    sanitize_surrogates,
+    sanitize_unicode_data,
+    yaml_safe_load_sanitized,
 )
 
 HARNESS_MODELS_PATH = DATA_DIR / "harness_models.json"
@@ -117,7 +123,7 @@ def get_harness_models_config() -> Dict[str, Any]:
     ensure_directories()
     if HARNESS_MODELS_PATH.exists():
         try:
-            data = json.loads(HARNESS_MODELS_PATH.read_text(encoding="utf-8"))
+            data = json_loads_sanitized(read_text_sanitized(HARNESS_MODELS_PATH))
             if "tier_map" in data and "native_models" in data:
                 data.setdefault("custom_providers", [])
                 data["best_practices"] = MODEL_BEST_PRACTICES
@@ -130,7 +136,7 @@ def get_harness_models_config() -> Dict[str, Any]:
         "custom_providers": [],
         "best_practices": MODEL_BEST_PRACTICES,
     }
-    HARNESS_MODELS_PATH.write_text(json.dumps(default_payload, indent=2), encoding="utf-8")
+    HARNESS_MODELS_PATH.write_text(json_dumps_sanitized(default_payload, indent=2), encoding="utf-8")
     return default_payload
 
 
@@ -170,13 +176,15 @@ def save_harness_models_config(
                 existing_oc_ids.add(full_id)
     native_models["opencode"] = oc_list
 
-    payload = {
-        "tier_map": tier_map,
-        "native_models": native_models,
-        "custom_providers": custom_providers,
-        "best_practices": MODEL_BEST_PRACTICES,
-    }
-    HARNESS_MODELS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    payload = sanitize_unicode_data(
+        {
+            "tier_map": tier_map,
+            "native_models": native_models,
+            "custom_providers": custom_providers,
+            "best_practices": MODEL_BEST_PRACTICES,
+        }
+    )
+    HARNESS_MODELS_PATH.write_text(json_dumps_sanitized(payload, indent=2), encoding="utf-8")
     return payload
 
 
@@ -189,10 +197,17 @@ def sync_models_from_installed_clis() -> Dict[str, Any]:
     agy_bin = shutil.which(settings.antigravity_binary)
     if agy_bin:
         try:
-            proc = subprocess.run([agy_bin, "models"], capture_output=True, text=True, timeout=8, encoding="utf-8")
+            proc = subprocess.run(
+                [agy_bin, "models"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                encoding="utf-8",
+                errors="replace",
+            )
             if proc.returncode == 0:
                 existing_ids = {m["id"] for m in native.get("antigravity", [])}
-                for line in proc.stdout.splitlines():
+                for line in sanitize_surrogates(proc.stdout or "").splitlines():
                     line = line.strip()
                     if not line or line.startswith("Fetching"):
                         continue
@@ -210,10 +225,17 @@ def sync_models_from_installed_clis() -> Dict[str, Any]:
     oc_bin = shutil.which(settings.opencode_binary)
     if oc_bin:
         try:
-            proc = subprocess.run([oc_bin, "models"], capture_output=True, text=True, timeout=8, encoding="utf-8")
+            proc = subprocess.run(
+                [oc_bin, "models"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                encoding="utf-8",
+                errors="replace",
+            )
             if proc.returncode == 0:
                 existing_ids = {m["id"] for m in native.get("opencode", [])}
-                for line in proc.stdout.splitlines():
+                for line in sanitize_surrogates(proc.stdout or "").splitlines():
                     m_id = line.strip()
                     if m_id and "/" in m_id and m_id not in existing_ids:
                         tier_guess = "fast" if "flash" in m_id or "lightning" in m_id else "coding"
@@ -230,16 +252,17 @@ _IGNORED_SKILL_DIRS = {".git", "__pycache__", "node_modules", ".venv", ".pytest_
 
 def _parse_skill_frontmatter(raw_md: str) -> tuple[Dict[str, Any], str]:
     """Extract YAML frontmatter (if present) and markdown body from a SKILL.md file."""
-    m = re.match(r"^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n?([\s\S]*)$", raw_md)
+    clean_md = sanitize_surrogates(raw_md)
+    m = re.match(r"^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n?([\s\S]*)$", clean_md)
     if not m:
-        return {}, raw_md
+        return {}, clean_md
     try:
-        meta = yaml.safe_load(m.group(1)) or {}
+        meta = yaml_safe_load_sanitized(m.group(1)) or {}
         if not isinstance(meta, dict):
             meta = {}
     except Exception:
         meta = {}
-    return meta, m.group(2)
+    return meta, sanitize_surrogates(m.group(2))
 
 
 def resolve_skill_source_dir(source_dir: str) -> Optional[Path]:
@@ -261,7 +284,7 @@ def inspect_skill_directory(source_dir: str) -> Dict[str, Any]:
     meta: Dict[str, Any] = {}
     body = ""
     if skill_md_path.exists():
-        meta, body = _parse_skill_frontmatter(skill_md_path.read_text(encoding="utf-8", errors="replace"))
+        meta, body = _parse_skill_frontmatter(read_text_sanitized(skill_md_path))
 
     discovered_files: List[str] = []
     counts = {"references": 0, "scripts": 0, "assets": 0, "resources": 0, "other": 0}
@@ -271,7 +294,7 @@ def inspect_skill_directory(source_dir: str) -> Dict[str, Any]:
         rel_parts = fpath.relative_to(resolved).parts
         if any(p in _IGNORED_SKILL_DIRS for p in rel_parts):
             continue
-        rel_posix = "/".join(rel_parts)
+        rel_posix = sanitize_surrogates("/".join(rel_parts))
         discovered_files.append(rel_posix)
         if rel_posix.lower() == "skill.md":
             continue
@@ -281,17 +304,17 @@ def inspect_skill_directory(source_dir: str) -> Dict[str, Any]:
         else:
             counts["other"] += 1
 
-    skill_slug = str(meta.get("name") or resolved.name).strip().lower().replace(" ", "-")
-    skill_title = str(meta.get("title") or meta.get("name") or resolved.name).replace("-", " ").title()
-    skill_desc = str(meta.get("description") or f"Folder-backed skill loaded from {resolved.name}").strip()
+    skill_slug = sanitize_surrogates(str(meta.get("name") or resolved.name)).strip().lower().replace(" ", "-")
+    skill_title = sanitize_surrogates(str(meta.get("title") or meta.get("name") or resolved.name)).replace("-", " ").title()
+    skill_desc = sanitize_surrogates(str(meta.get("description") or f"Folder-backed skill loaded from {resolved.name}")).strip()
 
     return {
-        "source_dir": str(resolved).replace("\\", "/"),
+        "source_dir": sanitize_surrogates(str(resolved).replace("\\", "/")),
         "has_skill_md": skill_md_path.exists(),
         "id": skill_slug,
         "name": skill_title,
         "description": skill_desc,
-        "instructions_preview": body.strip()[:6000],
+        "instructions_preview": sanitize_surrogates(body).strip()[:6000],
         "files": discovered_files,
         "counts": counts,
     }
@@ -315,7 +338,7 @@ def resolve_effective_skill_slug(sk: SkillSpec) -> str:
     if resolved and is_placeholder:
         skill_md_path = resolved / "SKILL.md"
         if skill_md_path.exists():
-            meta, _ = _parse_skill_frontmatter(skill_md_path.read_text(encoding="utf-8", errors="replace"))
+            meta, _ = _parse_skill_frontmatter(read_text_sanitized(skill_md_path))
             fm_name = str(meta.get("name") or "").strip()
             if fm_name:
                 return _sanitize_skill_slug(fm_name)
@@ -332,16 +355,16 @@ def load_skill_bundle_files(sk: SkillSpec, target_skill_root: str) -> tuple[List
 
     if resolved:
         has_skill_md = False
-        effective_body = sk.instructions or ""
+        effective_body = sanitize_surrogates(sk.instructions or "")
         for fpath in sorted(resolved.rglob("*")):
             if not fpath.is_file():
                 continue
             rel_parts = fpath.relative_to(resolved).parts
             if any(p in _IGNORED_SKILL_DIRS for p in rel_parts):
                 continue
-            rel_posix = "/".join(rel_parts)
+            rel_posix = sanitize_surrogates("/".join(rel_parts))
             try:
-                text_content = fpath.read_text(encoding="utf-8", errors="replace")
+                text_content = read_text_sanitized(fpath)
             except Exception:
                 continue
             if rel_posix.lower() == "skill.md":
@@ -362,7 +385,7 @@ def load_skill_bundle_files(sk: SkillSpec, target_skill_root: str) -> tuple[List
             fallback_md = (
                 "---\n"
                 f"name: {slug}\n"
-                f"description: {json.dumps(sk.description)}\n"
+                f"description: {json_dumps_sanitized(sk.description)}\n"
                 "---\n\n"
                 f"# {sk.name}\n\n"
                 f"{effective_body.strip()}\n"
@@ -381,7 +404,7 @@ def load_skill_bundle_files(sk: SkillSpec, target_skill_root: str) -> tuple[List
     skill_md = (
         "---\n"
         f"name: {slug}\n"
-        f"description: {json.dumps(sk.description)}\n"
+        f"description: {json_dumps_sanitized(sk.description)}\n"
         "---\n\n"
         f"# {sk.name}\n\n"
         f"{sk.instructions.strip()}\n"

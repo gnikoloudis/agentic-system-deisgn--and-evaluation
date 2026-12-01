@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.blueprints import router as blueprints_router
 from app.api.evaluations import router as evaluations_router
@@ -18,6 +19,7 @@ from app.config import (
     save_app_config,
 )
 from app.db.database import cleanup_orphaned_running_runs, init_db
+from app.utils.unicode import SanitizedJSONResponse, sanitize_unicode_data
 
 
 @asynccontextmanager
@@ -35,8 +37,21 @@ app = FastAPI(
         "Design multi-agent architectures visually or in YAML, compile to Claude Code, Antigravity, "
         "and OpenCode, execute tasks in isolated Git sandboxes, and evaluate performance across 4 layers."
     ),
+    default_response_class=SanitizedJSONResponse,
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def sanitized_http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    headers = getattr(exc, "headers", None)
+    if exc.status_code in (204, 304):
+        return Response(status_code=exc.status_code, headers=headers)
+    return SanitizedJSONResponse(
+        {"detail": sanitize_unicode_data(exc.detail)},
+        status_code=exc.status_code,
+        headers=headers,
+    )
 
 app.add_middleware(
     CORSMiddleware,

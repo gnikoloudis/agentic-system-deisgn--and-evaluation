@@ -6,13 +6,13 @@ and provides a curated catalog of standard presets (code-graph, sqlite, yahoofin
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.config import ROOT_DIR
 from app.schemas.blueprint import MCPServerSpec
+from app.utils.unicode import json_loads_sanitized, read_text_sanitized
 
 # Built-in Standard Presets for common agentic workflows
 MCP_PRESETS: Dict[str, MCPServerSpec] = {
@@ -105,8 +105,8 @@ def detect_host_mcp_servers(workspace_dir: Optional[Path] = None) -> List[MCPSer
         if not cfg_path.exists():
             continue
         try:
-            raw = cfg_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
+            raw = read_text_sanitized(cfg_path)
+            data = json_loads_sanitized(raw)
             # Standard mcpServers structure or OpenCode "mcp" structure
             mcp_servers = data.get("mcpServers") or data.get("mcp_servers") or data.get("mcp") or {}
             if not isinstance(mcp_servers, dict):

@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
 
 from app.compilers.base import (
     get_harness_models_config,
@@ -53,6 +51,13 @@ from app.schemas.evaluation import (
     StartRunRequest,
     TelemetryEvent,
 )
+from app.utils.unicode import (
+    SanitizedBaseModel,
+    json_loads_sanitized,
+    read_text_sanitized,
+    sanitize_surrogates,
+    sanitize_unicode_data,
+)
 
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
@@ -77,6 +82,7 @@ def api_get_harness_models() -> Dict[str, Any]:
 @router.put("/harnesses/models")
 def api_update_harness_models(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Save updated per-harness tier mappings, custom native models, and enterprise OpenAI-compatible providers."""
+    payload = sanitize_unicode_data(payload)
     curr = get_harness_models_config()
     tier_map = payload.get("tier_map") or curr["tier_map"]
     native_models = payload.get("native_models") or curr["native_models"]
@@ -168,7 +174,7 @@ async def api_stop_run(run_id: str, evaluate: bool = True) -> RunRecordSchema:
     return updated
 
 
-class EvaluateDirectoryRequest(BaseModel):
+class EvaluateDirectoryRequest(SanitizedBaseModel):
     project_directory: str
     task_id: Optional[str] = None
     architecture_id: Optional[str] = None
@@ -209,14 +215,14 @@ async def api_evaluate_deployed_directory(req: EvaluateDirectoryRequest) -> RunR
     topo_cfg: Dict[str, Any] = {}
     if topo_cfg_path.exists():
         try:
-            topo_cfg = json.loads(topo_cfg_path.read_text(encoding="utf-8"))
+            topo_cfg = json_loads_sanitized(read_text_sanitized(topo_cfg_path))
         except Exception:
             topo_cfg = {}
 
     state_data: Dict[str, Any] = {}
     if state_path.exists():
         try:
-            state_data = json.loads(state_path.read_text(encoding="utf-8"))
+            state_data = json_loads_sanitized(read_text_sanitized(state_path))
         except Exception:
             state_data = {}
 
@@ -399,7 +405,7 @@ def api_get_formatted_run_log(run_id: str) -> Dict[str, str]:
     run = get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-    return {"run_id": run_id, "log": format_run_plain_text_log(run_id)}
+    return {"run_id": sanitize_surrogates(run_id), "log": sanitize_surrogates(format_run_plain_text_log(run_id))}
 
 
 @router.post("/{run_id}/telemetry", response_model=TelemetryEvent)
@@ -419,14 +425,14 @@ async def api_stream_telemetry_sse(run_id: str) -> StreamingResponse:
         # First yield existing events
         existing = list_telemetry_events(run_id)
         for ev in existing:
-            yield f"data: {ev.model_dump_json()}\n\n"
+            yield sanitize_surrogates(f"data: {ev.model_dump_json()}\n\n")
 
         q = event_bus.subscribe(run_id)
         try:
             while True:
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=15.0)
-                    yield f"data: {ev.model_dump_json()}\n\n"
+                    yield sanitize_surrogates(f"data: {ev.model_dump_json()}\n\n")
                     if ev.event_type == "SessionStop":
                         break
                 except asyncio.TimeoutError:
