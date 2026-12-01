@@ -16,6 +16,7 @@ orchestrator:
   name: Solo Senior Engineer
   role: Autonomous full-stack engineer handling exploration, coding, and testing directly
   model: coding
+  harness_models: {}
   system_prompt: 'You are an autonomous Principal Software Engineer.
 
     Execute tasks efficiently by following a strict 3-step loop:
@@ -34,6 +35,7 @@ orchestrator:
   - grep
   - glob
   - bash
+  mcp_servers: []
   permissions:
     allow_shell: true
     allow_write: true
@@ -57,7 +59,9 @@ skills:
     Do not complete your response until all tests pass with exit code 0.
 
     '
+  source_dir: null
   trigger_command: /tdd-verify
+commands: []
 hooks:
 - id: block_dangerous_shell
   event: PreToolUse
@@ -77,16 +81,16 @@ topology:
     target: tdd-verify
     condition: After modifying code
     order: 1
-    required: true
-    max_loops: 3
+    required: false
+    max_loops: 1
 visual_layout:
   nodes:
     root_orchestrator:
-      x: 360.0
-      y: 120.0
+      x: 277.0
+      y: 88.0
     tdd-verify:
-      x: 360.0
-      y: 320.0
+      x: 129.0
+      y: 419.0
     block_dangerous_shell:
-      x: 680.0
-      y: 120.0
+      x: 980.0
+      y: -111.0

@@ -44,7 +44,7 @@ orchestrator:
   - sqlite
   permissions:
     allow_shell: false
-    allow_write: false
+    allow_write: true
     allow_network: false
     allowed_commands: []
     blocked_commands:
@@ -195,8 +195,10 @@ mcp_servers:
   transport: stdio
   command: python
   args:
-  - -m
-  - yfinance_mcp_server
+  - --directory
+  - D:/Python_Projects/EasyMoney Tool Analysis/yfinance-mcp-server
+  - run
+  - main.py
   url: null
   env: {}
 topology:
@@ -252,8 +254,8 @@ visual_layout:
       x: 326.0
       y: -158.0
     report_qa_auditor:
-      x: 1185.0
-      y: 93.0
+      x: 1279.0
+      y: 236.0
     sqlite:
       x: 448.0
       y: 510.0
@@ -264,8 +266,8 @@ visual_layout:
       x: 41.0
       y: 171.0
     correlation_analyst:
-      x: 841.0
-      y: 136.0
+      x: 819.0
+      y: 190.0
     finacial_reporter:
       x: 782.0
       y: 836.0

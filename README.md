@@ -160,9 +160,12 @@ To add HarnessForge to your harness (e.g. `mcp.json`):
 ```json
 {
   "mcpServers": {
-    "harnessforge": {
-      "command": "python",
-      "args": ["-m", "app.mcp.server"],
+ "harnessforge": {
+      "command": "D:/Python_Projects/Harness Evaluation Tool/backend/.venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "app.mcp.server"
+      ],
       "env": {
         "PYTHONPATH": "D:/Python_Projects/Harness Evaluation Tool/backend"
       }

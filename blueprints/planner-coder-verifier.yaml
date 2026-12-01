@@ -612,7 +612,7 @@ skills:
     - **Tight Coupling**: API structure shouldn''t mirror database schema'
   source_dir: D:/AI Harness skills/skills/api-design-principles
   trigger_command: /ba-template-3
-- id: fastapi-export
+- id: fastapi-expert
   name: Fastapi Expert
   description: 'Use when building high-performance async Python APIs with FastAPI and Pydantic V2. Invoke
     to create REST endpoints, define Pydantic models, implement authentication flows, set up async SQLAlchemy
@@ -680,7 +680,7 @@ skills:
     \nFastAPI, Pydantic V2, async SQLAlchemy, Alembic migrations, JWT/OAuth2, pytest-asyncio, httpx, BackgroundTasks,\
     \ WebSockets, dependency injection, OpenAPI/Swagger\n\n[Documentation](https://jeffallan.github.io/claude-skil"
   source_dir: D:/AI Harness skills/skills/fastapi-expert
-  trigger_command: /fastapi-export
+  trigger_command: /fastapi-expert
 - id: frontend-design
   name: Frontend Design
   description: Guidance for distinctive, intentional visual design when building new UI or reshaping an
@@ -900,7 +900,7 @@ skills:
     \n## Knowledge Reference\n\nReact 19, Server Components, use() hook, Suspense, TypeScript, TanStack\
     \ Query, Zustand, Redux Toolkit, React Router, React Testing Library, Vitest/Jest, Next.js App Router,\
     \ accessibility (WCAG)\n\n[Documentation](https://jeffallan.github.io/claude-skills/skills/frontend/react-expert/)"
-  source_dir: D:\AI Harness skills\skills\tdd-guide
+  source_dir: D:/AI Harness skills/skills/react-expert
   trigger_command: /react-expert
 - id: tdd-guide
   name: Tdd Guide
@@ -994,8 +994,7 @@ mcp_servers:
   command: npx
   args:
   - -y
-  - '@modelcontextprotocol/server-filesystem'
-  - .
+  - '@playwright/mcp@latest'
   url: null
   env: {}
 - id: code-graph
@@ -1061,51 +1060,58 @@ topology:
     order: 7
     required: false
     max_loops: 1
+  - id: e_planner_ba-template-3_365
+    source: planner
+    target: ba-template-3
+    condition: Applies /ba-template-3
+    order: 8
+    required: false
+    max_loops: 1
   - id: e_ba-template-4_planner_683
     source: planner
-    target: fastapi-export
+    target: fastapi-expert
     condition: Applies /ba-template-4
-    order: 8
+    order: 9
     required: false
     max_loops: 1
   - id: e_ba-template-5_planner_228
     source: planner
     target: frontend-design
     condition: Applies /ba-template-5
-    order: 9
+    order: 10
     required: false
     max_loops: 1
   - id: e_verifier_ba-template-6_732
     source: verifier
     target: code-documenter
     condition: Applies /ba-template-6
-    order: 10
+    order: 11
     required: false
     max_loops: 1
   - id: e_skill_diff_audit
     source: verifier
     target: diff-audit
     condition: Applies /diff-audit regression checklist
-    order: 11
+    order: 12
     required: false
     max_loops: 1
 visual_layout:
   nodes:
     root_orchestrator:
-      x: -15.0
-      y: 311.0
+      x: -321.0
+      y: 182.0
     planner:
       x: -496.0
       y: 506.0
     coder:
-      x: 14.0
-      y: 699.0
+      x: 127.0
+      y: 507.0
     verifier:
-      x: 727.0
-      y: 786.0
+      x: 878.0
+      y: 492.0
     diff-audit:
-      x: 502.0
-      y: 1255.0
+      x: 839.0
+      y: 1085.0
     enforce_orchestrator_delegation:
       x: 93.0
       y: -34.0
@@ -1116,20 +1122,17 @@ visual_layout:
       x: -62.0
       y: 714.0
     ba-template-3:
-      x: -1104.0
-      y: 296.0
+      x: -1113.0
+      y: 461.0
     playwright:
-      x: 930.0
-      y: 1214.0
+      x: 1043.0
+      y: 792.0
     tdd-guide:
-      x: -280.0
-      y: 1153.0
+      x: -275.0
+      y: 1167.0
     python-pro:
       x: -436.0
       y: 1452.0
-    fastapi-export:
-      x: -1124.0
-      y: 656.0
     frontend-design:
       x: -1117.0
       y: 917.0
@@ -1137,8 +1140,11 @@ visual_layout:
       x: -592.0
       y: 1178.0
     code-documenter:
-      x: 163.0
-      y: 1278.0
+      x: 512.0
+      y: 1175.0
     code-graph:
       x: 256.0
       y: 950.0
+    fastapi-expert:
+      x: -1124.0
+      y: 656.0
