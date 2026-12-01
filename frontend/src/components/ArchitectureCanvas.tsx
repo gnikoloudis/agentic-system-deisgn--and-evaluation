@@ -16,6 +16,7 @@ import {
 import {
   Bot,
   Cpu,
+  Globe,
   ShieldAlert,
   Sparkles,
   Wrench,
@@ -24,20 +25,49 @@ import {
 } from "lucide-react";
 import type { AgentArchitecture, HarnessModelsConfig, HarnessType } from "../types";
 
+export type CanvasNodeKind = "orchestrator" | "subagent" | "skill" | "hook" | "mcp";
+
+export function makeCanvasNodeKey(kind: CanvasNodeKind, id: string): string {
+  return `${kind}:${id}`;
+}
+
+export function parseCanvasNodeKey(key: string): { kind: CanvasNodeKind | null; id: string } {
+  const prefixes: CanvasNodeKind[] = ["orchestrator", "subagent", "skill", "hook", "mcp"];
+  for (const kind of prefixes) {
+    const prefix = `${kind}:`;
+    if (key.startsWith(prefix)) {
+      return { kind, id: key.slice(prefix.length) };
+    }
+  }
+  return { kind: null, id: key };
+}
+
+interface AgentMcpBindingItem {
+  id: string;
+  transport: "stdio" | "sse" | "http" | "missing";
+  summary: string;
+  cwd?: string | null;
+}
+
 interface CustomNodeData extends Record<string, unknown> {
   label: string;
-  nodeType: "orchestrator" | "subagent" | "skill" | "hook" | "mcp";
+  nodeType: CanvasNodeKind;
   subtitle: string;
   model?: string;
   resolvedModel?: string;
   allowWrite?: boolean;
   allowShell?: boolean;
+  allowNetwork?: boolean;
+  toolsCount?: number;
+  mcpBindings?: AgentMcpBindingItem[];
+  onSelectAgentMcp?: (agentCanvasKey: string, mcpId: string) => void;
+  canvasKey?: string;
   isActive?: boolean;
   isSelected?: boolean;
 }
 
 function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
-  const badgeStyles: Record<CustomNodeData["nodeType"], string> = {
+  const badgeStyles: Record<CanvasNodeKind, string> = {
     orchestrator:
       "border-indigo-500/80 bg-gradient-to-br from-indigo-950/95 via-slate-900 to-slate-900 shadow-lg shadow-indigo-500/15",
     subagent:
@@ -49,7 +79,7 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
     mcp: "border-purple-500/70 bg-gradient-to-br from-purple-950/85 via-slate-900 to-slate-900",
   };
 
-  const typeLabel: Record<CustomNodeData["nodeType"], string> = {
+  const typeLabel: Record<CanvasNodeKind, string> = {
     orchestrator: "ROOT ORCHESTRATOR",
     subagent: "SUBAGENT",
     skill: "SKILL / COMMAND",
@@ -68,9 +98,14 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
       ? ShieldAlert
       : Wrench;
 
+  const mcpBindings = data.mcpBindings || [];
+  const hasMcps = mcpBindings.length > 0;
+
   return (
     <div
-      className={`min-w-[235px] max-w-[270px] rounded-xl border-2 px-3.5 py-3 transition-all ${
+      className={`${
+        hasMcps ? "min-w-[250px] max-w-[300px]" : "min-w-[235px] max-w-[270px]"
+      } rounded-xl border-2 px-3.5 py-3 transition-all ${
         badgeStyles[data.nodeType]
       } ${
         data.isActive
@@ -90,6 +125,12 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
           <IconComponent className="w-3 h-3 text-indigo-400" />
           {typeLabel[data.nodeType]}
         </span>
+        {hasMcps && (
+          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-950/90 text-purple-200 border border-purple-500/60 shrink-0">
+            <Wrench className="w-2.5 h-2.5 text-purple-300" />
+            MCP ×{mcpBindings.length}
+          </span>
+        )}
       </div>
 
       {data.model && (
@@ -108,28 +149,82 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
       </div>
 
       {(data.nodeType === "orchestrator" || data.nodeType === "subagent") && (
-        <div className="flex items-center gap-2 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] text-slate-300">
-          <span
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded ${
-              data.allowWrite
-                ? "bg-emerald-950/80 text-emerald-300 border border-emerald-700/50"
-                : "bg-slate-800 text-slate-400"
-            }`}
-          >
-            <Lock className="w-2.5 h-2.5" />
-            {data.allowWrite ? "Write: ON" : "Read-Only"}
-          </span>
-          <span
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded ${
-              data.allowShell
-                ? "bg-indigo-950/80 text-indigo-300 border border-indigo-700/50"
-                : "bg-slate-800 text-slate-400"
-            }`}
-          >
-            <Terminal className="w-2.5 h-2.5" />
-            {data.allowShell ? "Shell: ON" : "No Shell"}
-          </span>
-        </div>
+        <>
+          <div className="flex items-center flex-wrap gap-1.5 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] text-slate-300">
+            <span
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded ${
+                data.allowWrite
+                  ? "bg-emerald-950/80 text-emerald-300 border border-emerald-700/50"
+                  : "bg-slate-800 text-slate-400"
+              }`}
+            >
+              <Lock className="w-2.5 h-2.5" />
+              {data.allowWrite ? "Write: ON" : "Read-Only"}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded ${
+                data.allowShell
+                  ? "bg-indigo-950/80 text-indigo-300 border border-indigo-700/50"
+                  : "bg-slate-800 text-slate-400"
+              }`}
+            >
+              <Terminal className="w-2.5 h-2.5" />
+              {data.allowShell ? "Shell: ON" : "No Shell"}
+            </span>
+            {data.allowNetwork && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/80 text-sky-300 border border-sky-700/50">
+                <Globe className="w-2.5 h-2.5" />
+                Net: ON
+              </span>
+            )}
+            {typeof data.toolsCount === "number" && data.toolsCount > 0 && (
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700/80">
+                {data.toolsCount} tools
+              </span>
+            )}
+          </div>
+
+          {hasMcps && (
+            <div className="rounded-lg border border-purple-500/45 bg-purple-950/35 px-2 py-1.5 mt-2 space-y-1">
+              <div className="text-[9px] font-bold uppercase tracking-wider text-purple-300/90">
+                MCP Servers
+              </div>
+              {mcpBindings.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (data.canvasKey && data.onSelectAgentMcp) {
+                      data.onSelectAgentMcp(data.canvasKey, b.id);
+                    }
+                  }}
+                  title={`Click to configure MCP server '${b.id}' inline`}
+                  className="nodrag nopan w-full text-left rounded bg-slate-950/75 hover:bg-purple-950/70 border border-purple-800/50 hover:border-purple-400/70 px-1.5 py-1 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="font-mono text-[10px] font-semibold text-purple-200 truncate">
+                      {b.id}
+                    </span>
+                    <span
+                      className={`text-[8px] font-bold uppercase px-1 py-0.2 rounded shrink-0 ${
+                        b.transport === "missing"
+                          ? "bg-amber-950 text-amber-300 border border-amber-600/60"
+                          : "bg-purple-900/80 text-purple-200 border border-purple-600/60"
+                      }`}
+                    >
+                      {b.transport === "missing" ? "MISSING" : b.transport.toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[9px] text-slate-400 truncate mt-0.5">
+                    {b.summary}
+                    {b.cwd ? ` · cwd: ${b.cwd}` : ""}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
 
       <Handle
@@ -152,6 +247,7 @@ interface Props {
   activeAgentId?: string | null;
   selectedNodeId: string | null;
   onSelectNode: (id: string) => void;
+  onSelectAgentMcp?: (agentCanvasKey: string, mcpId: string) => void;
   onUpdateBlueprint: (updated: AgentArchitecture) => void;
 }
 
@@ -162,6 +258,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
   activeAgentId,
   selectedNodeId,
   onSelectNode,
+  onSelectAgentMcp,
   onUpdateBlueprint,
 }) => {
   const resolveNodeModel = useCallback(
@@ -179,10 +276,71 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     const layout = blueprint.visual_layout?.nodes || {};
     const flowNodes: Node[] = [];
 
+    const agentIds = new Set([
+      blueprint.orchestrator.id,
+      ...blueprint.subagents.map((s) => s.id),
+    ]);
+    const skillIds = new Set(blueprint.skills.map((s) => s.id));
+    const hookIds = new Set(blueprint.hooks.map((h) => h.id));
+    const mcpIds = new Set((blueprint.mcp_servers || []).map((m) => m.id));
+    const mcpMap = new Map((blueprint.mcp_servers || []).map((m) => [m.id, m]));
+
+    const parsedSelected = selectedNodeId ? parseCanvasNodeKey(selectedNodeId) : null;
+    const isNodeSelected = (kind: CanvasNodeKind, id: string): boolean => {
+      if (!parsedSelected) return false;
+      if (parsedSelected.kind) {
+        return parsedSelected.kind === kind && parsedSelected.id === id;
+      }
+      return parsedSelected.id === id;
+    };
+
+    const agentPositions = new Map<string, { x: number; y: number }>();
+
+    const getNodePosition = (
+      kind: CanvasNodeKind,
+      id: string,
+      defaultPos: { x: number; y: number }
+    ): { x: number; y: number } => {
+      const prefixed = layout[makeCanvasNodeKey(kind, id)];
+      if (prefixed) return prefixed;
+      if (kind === "mcp" && agentIds.has(id)) {
+        const agentPos = agentPositions.get(id);
+        if (agentPos) {
+          return { x: agentPos.x + 310, y: agentPos.y + 80 };
+        }
+      }
+      return layout[id] || defaultPos;
+    };
+
+    const buildAgentMcpBindings = (mcpIdsList: string[] = []): AgentMcpBindingItem[] =>
+      mcpIdsList.map((mid) => {
+        const srv = mcpMap.get(mid);
+        if (!srv) {
+          return {
+            id: mid,
+            transport: "missing",
+            summary: "Unconfigured — click to define",
+            cwd: null,
+          };
+        }
+        const summary =
+          srv.transport === "stdio"
+            ? `${srv.command || "npx"} ${(srv.args || []).slice(0, 2).join(" ")}`.trim()
+            : srv.url || srv.transport;
+        return {
+          id: srv.id,
+          transport: srv.transport,
+          summary,
+          cwd: srv.cwd || null,
+        };
+      });
+
     // 1. Root Orchestrator
-    const orchPos = layout[blueprint.orchestrator.id] || { x: 380, y: 40 };
+    const orchCanvasKey = makeCanvasNodeKey("orchestrator", blueprint.orchestrator.id);
+    const orchPos = getNodePosition("orchestrator", blueprint.orchestrator.id, { x: 380, y: 40 });
+    agentPositions.set(blueprint.orchestrator.id, orchPos);
     flowNodes.push({
-      id: blueprint.orchestrator.id,
+      id: orchCanvasKey,
       type: "architectureNode",
       position: orchPos,
       data: {
@@ -196,16 +354,23 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         ),
         allowWrite: blueprint.orchestrator.permissions.allow_write,
         allowShell: blueprint.orchestrator.permissions.allow_shell,
+        allowNetwork: blueprint.orchestrator.permissions.allow_network,
+        toolsCount: (blueprint.orchestrator.tools || []).length,
+        mcpBindings: buildAgentMcpBindings(blueprint.orchestrator.mcp_servers || []),
+        onSelectAgentMcp,
+        canvasKey: orchCanvasKey,
         isActive: activeAgentId === blueprint.orchestrator.id,
-        isSelected: selectedNodeId === blueprint.orchestrator.id,
+        isSelected: isNodeSelected("orchestrator", blueprint.orchestrator.id),
       },
     });
 
     // 2. Subagents
     blueprint.subagents.forEach((sa, idx) => {
-      const pos = layout[sa.id] || { x: 100 + idx * 290, y: 230 };
+      const saCanvasKey = makeCanvasNodeKey("subagent", sa.id);
+      const pos = getNodePosition("subagent", sa.id, { x: 100 + idx * 290, y: 230 });
+      agentPositions.set(sa.id, pos);
       flowNodes.push({
-        id: sa.id,
+        id: saCanvasKey,
         type: "architectureNode",
         position: pos,
         data: {
@@ -216,17 +381,22 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           resolvedModel: resolveNodeModel(sa.model, sa.harness_models),
           allowWrite: sa.permissions.allow_write,
           allowShell: sa.permissions.allow_shell,
+          allowNetwork: sa.permissions.allow_network,
+          toolsCount: (sa.tools || []).length,
+          mcpBindings: buildAgentMcpBindings(sa.mcp_servers || []),
+          onSelectAgentMcp,
+          canvasKey: saCanvasKey,
           isActive: activeAgentId === sa.id,
-          isSelected: selectedNodeId === sa.id,
+          isSelected: isNodeSelected("subagent", sa.id),
         },
       });
     });
 
     // 3. Skills
     blueprint.skills.forEach((sk, idx) => {
-      const pos = layout[sk.id] || { x: 140 + idx * 280, y: 430 };
+      const pos = getNodePosition("skill", sk.id, { x: 140 + idx * 280, y: 430 });
       flowNodes.push({
-        id: sk.id,
+        id: makeCanvasNodeKey("skill", sk.id),
         type: "architectureNode",
         position: pos,
         data: {
@@ -234,16 +404,16 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           nodeType: "skill",
           subtitle: sk.description,
           isActive: false,
-          isSelected: selectedNodeId === sk.id,
+          isSelected: isNodeSelected("skill", sk.id),
         },
       });
     });
 
     // 4. Hooks
     blueprint.hooks.forEach((hk, idx) => {
-      const pos = layout[hk.id] || { x: 680, y: 40 + idx * 140 };
+      const pos = getNodePosition("hook", hk.id, { x: 680, y: 40 + idx * 140 });
       flowNodes.push({
-        id: hk.id,
+        id: makeCanvasNodeKey("hook", hk.id),
         type: "architectureNode",
         position: pos,
         data: {
@@ -251,20 +421,20 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           nodeType: "hook",
           subtitle: `[${hk.event}] ${hk.matcher} -> ${hk.action.toUpperCase()}`,
           isActive: false,
-          isSelected: selectedNodeId === hk.id,
+          isSelected: isNodeSelected("hook", hk.id),
         },
       });
     });
 
     // 5. MCP Servers
     (blueprint.mcp_servers || []).forEach((srv, idx) => {
-      const pos = layout[srv.id] || { x: 680, y: 300 + idx * 130 };
+      const pos = getNodePosition("mcp", srv.id, { x: 680, y: 300 + idx * 130 });
       const endpointLabel =
         srv.transport === "stdio"
           ? `${srv.command || "npx"} ${(srv.args || []).slice(0, 2).join(" ")}`.trim()
           : srv.url || srv.transport;
       flowNodes.push({
-        id: srv.id,
+        id: makeCanvasNodeKey("mcp", srv.id),
         type: "architectureNode",
         position: pos,
         data: {
@@ -272,18 +442,15 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           nodeType: "mcp",
           subtitle: srv.description || `[${srv.transport.toUpperCase()}] ${endpointLabel}`,
           isActive: false,
-          isSelected: selectedNodeId === srv.id,
+          isSelected: isNodeSelected("mcp", srv.id),
         },
       });
     });
 
-    const agentIds = new Set([
-      blueprint.orchestrator.id,
-      ...blueprint.subagents.map((s) => s.id),
-    ]);
-    const skillIds = new Set(blueprint.skills.map((s) => s.id));
-    const hookIds = new Set(blueprint.hooks.map((h) => h.id));
-    const mcpIds = new Set((blueprint.mcp_servers || []).map((m) => m.id));
+    const agentCanvasKey = (id: string) =>
+      id === blueprint.orchestrator.id
+        ? makeCanvasNodeKey("orchestrator", id)
+        : makeCanvasNodeKey("subagent", id);
 
     const workflowEdges = blueprint.topology.edges
       .filter((e) => agentIds.has(e.source) && agentIds.has(e.target))
@@ -306,8 +473,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           : "#94a3b8";
         return {
           id: e.id,
-          source: e.source,
-          target: e.target,
+          source: agentCanvasKey(e.source),
+          target: agentCanvasKey(e.target),
           label: `#${stepNum} ${e.condition}${e.max_loops > 1 ? ` (≤${e.max_loops}x)` : ""}`,
           animated: true,
           style: {
@@ -330,8 +497,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         const skillId = isReversed ? e.source : e.target;
         return {
           id: e.id,
-          source: agentId,
-          target: skillId,
+          source: agentCanvasKey(agentId),
+          target: makeCanvasNodeKey("skill", skillId),
           label: `Uses Skill: /${skillId}`,
           animated: false,
           style: {
@@ -353,20 +520,22 @@ export const ArchitectureCanvas: React.FC<Props> = ({
 
     // Automatically render Guardrail Hook -> Target Agent binding edges
     blueprint.hooks.forEach((hk) => {
-      const targetNodeId =
-        hk.target_agent && hk.target_agent !== "*"
+      const targetAgentId =
+        hk.target_agent && hk.target_agent !== "*" && agentIds.has(hk.target_agent)
           ? hk.target_agent
           : blueprint.orchestrator.id;
+      const hookKey = makeCanvasNodeKey("hook", hk.id);
+      const targetKey = agentCanvasKey(targetAgentId);
       const alreadyHasEdge = flowEdges.some(
         (fe) =>
-          (fe.source === hk.id && fe.target === targetNodeId) ||
-          (fe.source === targetNodeId && fe.target === hk.id)
+          (fe.source === hookKey && fe.target === targetKey) ||
+          (fe.source === targetKey && fe.target === hookKey)
       );
       if (!alreadyHasEdge && hookIds.has(hk.id)) {
         flowEdges.push({
-          id: `hook_bind_${hk.id}_${targetNodeId}`,
-          source: hk.id,
-          target: targetNodeId,
+          id: `hook_bind_${hk.id}_${targetAgentId}`,
+          source: hookKey,
+          target: targetKey,
           label: `Guards [${hk.event}] (${hk.target_agent === "*" ? "All Agents" : hk.target_agent})`,
           animated: false,
           style: {
@@ -389,16 +558,18 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     // Automatically render Agent / Subagent -> Assigned MCP Server binding edges
     const addMcpEdge = (agentId: string, mcpId: string) => {
       if (!mcpIds.has(mcpId)) return;
+      const srcKey = agentCanvasKey(agentId);
+      const tgtKey = makeCanvasNodeKey("mcp", mcpId);
       const alreadyHas = flowEdges.some(
         (fe) =>
-          (fe.source === agentId && fe.target === mcpId) ||
-          (fe.source === mcpId && fe.target === agentId)
+          (fe.source === srcKey && fe.target === tgtKey) ||
+          (fe.source === tgtKey && fe.target === srcKey)
       );
       if (!alreadyHas) {
         flowEdges.push({
-          id: `mcp_bind_${agentId}_${mcpId}`,
-          source: agentId,
-          target: mcpId,
+          id: `mcp_bind_${srcKey}_${tgtKey}`,
+          source: srcKey,
+          target: tgtKey,
           label: `MCP: ${mcpId}`,
           animated: false,
           style: {
@@ -425,7 +596,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     });
 
     return { flowNodes, flowEdges };
-  }, [blueprint, activeAgentId, selectedNodeId, resolveNodeModel]);
+  }, [blueprint, activeAgentId, selectedNodeId, resolveNodeModel, onSelectAgentMcp]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodesAndEdges.flowNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(initialNodesAndEdges.flowEdges);
@@ -437,9 +608,25 @@ export const ArchitectureCanvas: React.FC<Props> = ({
 
   const onNodeDragStop = useCallback(
     (_: unknown, draggedNode: Node) => {
+      const parsed = parseCanvasNodeKey(draggedNode.id);
+      const existingLayout = blueprint.visual_layout?.nodes || {};
+      const allRawIds = [
+        blueprint.orchestrator.id,
+        ...blueprint.subagents.map((s) => s.id),
+        ...blueprint.skills.map((sk) => sk.id),
+        ...blueprint.hooks.map((h) => h.id),
+        ...(blueprint.mcp_servers || []).map((m) => m.id),
+      ];
+      const hasCollision = allRawIds.filter((x) => x === parsed.id).length > 1;
+      const prefixedKey = parsed.kind ? makeCanvasNodeKey(parsed.kind, parsed.id) : parsed.id;
+      const layoutKey =
+        parsed.kind && (hasCollision || Boolean(existingLayout[prefixedKey]))
+          ? prefixedKey
+          : parsed.id;
+
       const nextLayout = {
-        ...(blueprint.visual_layout?.nodes || {}),
-        [draggedNode.id]: {
+        ...existingLayout,
+        [layoutKey]: {
           x: Math.round(draggedNode.position.x),
           y: Math.round(draggedNode.position.y),
         },
@@ -455,11 +642,32 @@ export const ArchitectureCanvas: React.FC<Props> = ({
   const onConnect = useCallback(
     (connection: Connection) => {
       if (!connection.source || !connection.target) return;
-      // If dragging from a Guardrail Hook node to an Agent node, bind hook.target_agent to that agent
-      const sourceHook = blueprint.hooks.find((h) => h.id === connection.source);
-      if (sourceHook) {
+      const src = parseCanvasNodeKey(connection.source);
+      const tgt = parseCanvasNodeKey(connection.target);
+
+      const agentIds = new Set([
+        blueprint.orchestrator.id,
+        ...blueprint.subagents.map((s) => s.id),
+      ]);
+      const skillIds = new Set(blueprint.skills.map((s) => s.id));
+      const mcpIds = new Set((blueprint.mcp_servers || []).map((m) => m.id));
+      const hookIds = new Set(blueprint.hooks.map((h) => h.id));
+
+      const isAgentParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
+        p.kind === "orchestrator" ||
+        p.kind === "subagent" ||
+        (p.kind === null && agentIds.has(p.id));
+      const isHookParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
+        p.kind === "hook" || (p.kind === null && hookIds.has(p.id));
+      const isMcpParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
+        p.kind === "mcp" || (p.kind === null && mcpIds.has(p.id));
+      const isSkillParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
+        p.kind === "skill" || (p.kind === null && skillIds.has(p.id));
+
+      // 1. Guardrail Hook -> Agent node
+      if (isHookParsed(src) && isAgentParsed(tgt)) {
         const updatedHooks = blueprint.hooks.map((h) =>
-          h.id === sourceHook.id ? { ...h, target_agent: connection.target! } : h
+          h.id === src.id ? { ...h, target_agent: tgt.id } : h
         );
         onUpdateBlueprint({
           ...blueprint,
@@ -468,13 +676,13 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         return;
       }
 
-      // If dragging between an Agent/Subagent and an MCP Server node, assign that MCP server to the agent
-      const allMcps = blueprint.mcp_servers || [];
-      const mcpFromTarget = allMcps.find((m) => m.id === connection.target);
-      const mcpFromSource = allMcps.find((m) => m.id === connection.source);
-      if (mcpFromTarget || mcpFromSource) {
-        const mcpId = (mcpFromTarget || mcpFromSource)!.id;
-        const agentId = mcpFromTarget ? connection.source : connection.target;
+      // 2. Agent/Subagent <-> MCP Server node
+      if (
+        (isAgentParsed(src) && isMcpParsed(tgt)) ||
+        (isMcpParsed(src) && isAgentParsed(tgt))
+      ) {
+        const mcpId = isMcpParsed(tgt) ? tgt.id : src.id;
+        const agentId = isMcpParsed(tgt) ? src.id : tgt.id;
         if (agentId === blueprint.orchestrator.id) {
           const curr = blueprint.orchestrator.mcp_servers || [];
           if (!curr.includes(mcpId)) {
@@ -500,21 +708,16 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         }
       }
 
-      const agentIds = new Set([
-        blueprint.orchestrator.id,
-        ...blueprint.subagents.map((s) => s.id),
-      ]);
-      const skillIds = new Set(blueprint.skills.map((s) => s.id));
-
-      const isSourceSkill = skillIds.has(connection.source);
-      const isTargetSkill = skillIds.has(connection.target);
-
-      // Skill <-> Agent binding (always normalize direction to Agent -> Skill, required: false)
-      if (isSourceSkill || isTargetSkill) {
-        if (isSourceSkill && isTargetSkill) return; // Cannot connect skill to skill
-        const agentId = isSourceSkill ? connection.target : connection.source;
-        const skillId = isSourceSkill ? connection.source : connection.target;
-        if (!agentIds.has(agentId)) return;
+      // 3. Skill <-> Agent binding (always normalize direction to Agent -> Skill, required: false)
+      const srcIsSkill = isSkillParsed(src);
+      const tgtIsSkill = isSkillParsed(tgt);
+      if (srcIsSkill || tgtIsSkill) {
+        if (srcIsSkill && tgtIsSkill) return;
+        const agentParsed = srcIsSkill ? tgt : src;
+        const skillParsed = srcIsSkill ? src : tgt;
+        if (!isAgentParsed(agentParsed)) return;
+        const agentId = agentParsed.id;
+        const skillId = skillParsed.id;
 
         const alreadyBound = blueprint.topology.edges.some(
           (e) =>
@@ -564,11 +767,11 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         return;
       }
 
-      // Agent -> Agent workflow handoff edge
-      if (!agentIds.has(connection.source) || !agentIds.has(connection.target)) return;
-      if (connection.source === connection.target) return;
+      // 4. Agent -> Agent workflow handoff edge
+      if (!isAgentParsed(src) || !isAgentParsed(tgt)) return;
+      if (src.id === tgt.id) return;
       const alreadyExists = blueprint.topology.edges.some(
-        (e) => e.source === connection.source && e.target === connection.target
+        (e) => e.source === src.id && e.target === tgt.id
       );
       if (alreadyExists) return;
 
@@ -582,14 +785,14 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       );
 
       const nextOrder = existingWorkflow.length + 1;
-      const newEdgeId = `e_${connection.source}_${connection.target}_${Date.now().toString().slice(-3)}`;
+      const newEdgeId = `e_${src.id}_${tgt.id}_${Date.now().toString().slice(-3)}`;
       const nextWorkflow = [
         ...existingWorkflow,
         {
           id: newEdgeId,
-          source: connection.source,
-          target: connection.target,
-          condition: `Step ${nextOrder}: Delegate to ${connection.target}`,
+          source: src.id,
+          target: tgt.id,
+          condition: `Step ${nextOrder}: Delegate to ${tgt.id}`,
           order: nextOrder,
           required: true,
           max_loops: 1,
@@ -613,51 +816,155 @@ export const ArchitectureCanvas: React.FC<Props> = ({
 
   const onNodesDelete = useCallback(
     (deletedNodes: Node[]) => {
-      const deletedIds = new Set(
-        deletedNodes
-          .map((n) => n.id)
-          .filter((id) => id !== blueprint.orchestrator.id)
+      const deletedSubagents = new Set<string>();
+      const deletedSkills = new Set<string>();
+      const deletedHooks = new Set<string>();
+      const deletedMcps = new Set<string>();
+      const deletedCanvasKeys = new Set<string>();
+
+      for (const node of deletedNodes) {
+        const parsed = parseCanvasNodeKey(node.id);
+        if (
+          parsed.kind === "orchestrator" ||
+          (parsed.kind === null && parsed.id === blueprint.orchestrator.id)
+        ) {
+          continue;
+        }
+        if (parsed.kind === "subagent") {
+          deletedSubagents.add(parsed.id);
+          deletedCanvasKeys.add(makeCanvasNodeKey("subagent", parsed.id));
+        } else if (parsed.kind === "skill") {
+          deletedSkills.add(parsed.id);
+          deletedCanvasKeys.add(makeCanvasNodeKey("skill", parsed.id));
+        } else if (parsed.kind === "hook") {
+          deletedHooks.add(parsed.id);
+          deletedCanvasKeys.add(makeCanvasNodeKey("hook", parsed.id));
+        } else if (parsed.kind === "mcp") {
+          deletedMcps.add(parsed.id);
+          deletedCanvasKeys.add(makeCanvasNodeKey("mcp", parsed.id));
+        } else {
+          deletedSubagents.add(parsed.id);
+          deletedSkills.add(parsed.id);
+          deletedHooks.add(parsed.id);
+          deletedMcps.add(parsed.id);
+          deletedCanvasKeys.add(parsed.id);
+        }
+      }
+
+      if (
+        deletedSubagents.size === 0 &&
+        deletedSkills.size === 0 &&
+        deletedHooks.size === 0 &&
+        deletedMcps.size === 0
+      ) {
+        return;
+      }
+
+      const remainingSubagents = blueprint.subagents.filter(
+        (s) => !deletedSubagents.has(s.id)
       );
-      if (deletedIds.size === 0) return;
+      const remainingSkills = blueprint.skills.filter((sk) => !deletedSkills.has(sk.id));
+      const remainingHooks = blueprint.hooks.filter((h) => !deletedHooks.has(h.id));
+      const remainingMcps = (blueprint.mcp_servers || []).filter(
+        (m) => !deletedMcps.has(m.id)
+      );
+
+      const remainingRawIds = new Set<string>([
+        blueprint.orchestrator.id,
+        ...remainingSubagents.map((s) => s.id),
+        ...remainingSkills.map((sk) => sk.id),
+        ...remainingHooks.map((h) => h.id),
+        ...remainingMcps.map((m) => m.id),
+      ]);
 
       const nextLayoutNodes = { ...(blueprint.visual_layout?.nodes || {}) };
-      deletedIds.forEach((id) => {
-        delete nextLayoutNodes[id];
+      deletedCanvasKeys.forEach((k) => {
+        delete nextLayoutNodes[k];
       });
+      new Set([
+        ...deletedSubagents,
+        ...deletedSkills,
+        ...deletedHooks,
+        ...deletedMcps,
+      ]).forEach((rawId) => {
+        if (!remainingRawIds.has(rawId)) {
+          delete nextLayoutNodes[rawId];
+        }
+      });
+
+      const deletedAgentOrSkill = new Set<string>([
+        ...deletedSubagents,
+        ...deletedSkills,
+      ]);
 
       onUpdateBlueprint({
         ...blueprint,
         orchestrator: {
           ...blueprint.orchestrator,
-          mcp_servers: (blueprint.orchestrator.mcp_servers || []).filter((m) => !deletedIds.has(m)),
+          mcp_servers: (blueprint.orchestrator.mcp_servers || []).filter(
+            (m) => !deletedMcps.has(m)
+          ),
         },
-        subagents: blueprint.subagents
-          .filter((s) => !deletedIds.has(s.id))
-          .map((s) => ({
-            ...s,
-            mcp_servers: (s.mcp_servers || []).filter((m) => !deletedIds.has(m)),
-          })),
-        skills: blueprint.skills.filter((sk) => !deletedIds.has(sk.id)),
-        hooks: blueprint.hooks.filter((h) => !deletedIds.has(h.id)),
-        mcp_servers: (blueprint.mcp_servers || []).filter((m) => !deletedIds.has(m.id)),
+        subagents: remainingSubagents.map((s) => ({
+          ...s,
+          mcp_servers: (s.mcp_servers || []).filter((m) => !deletedMcps.has(m)),
+        })),
+        skills: remainingSkills,
+        hooks: remainingHooks.map((h) =>
+          deletedSubagents.has(h.target_agent) ? { ...h, target_agent: "*" } : h
+        ),
+        commands: (blueprint.commands || []).map((c) =>
+          c.agent && deletedSubagents.has(c.agent) ? { ...c, agent: null } : c
+        ),
+        mcp_servers: remainingMcps,
         topology: {
           ...blueprint.topology,
           edges: blueprint.topology.edges.filter(
-            (e) => !deletedIds.has(e.source) && !deletedIds.has(e.target)
+            (e) =>
+              !deletedAgentOrSkill.has(e.source) && !deletedAgentOrSkill.has(e.target)
           ),
         },
         visual_layout: { nodes: nextLayoutNodes },
       });
-      onSelectNode(blueprint.orchestrator.id);
+      onSelectNode(makeCanvasNodeKey("orchestrator", blueprint.orchestrator.id));
     },
     [blueprint, onUpdateBlueprint, onSelectNode]
   );
 
   const onEdgesDelete = useCallback(
     (deletedEdges: Edge[]) => {
-      const deletedEdgeIds = new Set(deletedEdges.map((e) => e.id));
-      const remainingEdges = blueprint.topology.edges.filter((e) => !deletedEdgeIds.has(e.id));
-      if (remainingEdges.length === blueprint.topology.edges.length) return;
+      const deletedTopologyEdgeIds = new Set<string>();
+      const unboundMcpsByAgent = new Map<string, Set<string>>();
+      const unboundHookIds = new Set<string>();
+
+      for (const edge of deletedEdges) {
+        if (edge.id.startsWith("mcp_bind_")) {
+          const src = parseCanvasNodeKey(edge.source);
+          const tgt = parseCanvasNodeKey(edge.target);
+          const agentId =
+            src.kind === "mcp" ? tgt.id : src.id;
+          const mcpId =
+            src.kind === "mcp" ? src.id : tgt.id;
+          if (!unboundMcpsByAgent.has(agentId)) {
+            unboundMcpsByAgent.set(agentId, new Set());
+          }
+          unboundMcpsByAgent.get(agentId)!.add(mcpId);
+        } else if (edge.id.startsWith("hook_bind_")) {
+          const src = parseCanvasNodeKey(edge.source);
+          unboundHookIds.add(src.id);
+        } else {
+          deletedTopologyEdgeIds.add(edge.id);
+        }
+      }
+
+      const remainingEdges = blueprint.topology.edges.filter(
+        (e) => !deletedTopologyEdgeIds.has(e.id)
+      );
+      const topologyChanged = remainingEdges.length !== blueprint.topology.edges.length;
+      const mcpBindingsChanged = unboundMcpsByAgent.size > 0;
+      const hookBindingsChanged = unboundHookIds.size > 0;
+
+      if (!topologyChanged && !mcpBindingsChanged && !hookBindingsChanged) return;
 
       const agentIds = new Set([
         blueprint.orchestrator.id,
@@ -682,8 +989,33 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target))
         .map((e, i) => ({ ...e, order: workflowEdges.length + i + 1 }));
 
+      const orchRemovedMcps = unboundMcpsByAgent.get(blueprint.orchestrator.id);
+
       onUpdateBlueprint({
         ...blueprint,
+        orchestrator: orchRemovedMcps
+          ? {
+              ...blueprint.orchestrator,
+              mcp_servers: (blueprint.orchestrator.mcp_servers || []).filter(
+                (m) => !orchRemovedMcps.has(m)
+              ),
+            }
+          : blueprint.orchestrator,
+        subagents: mcpBindingsChanged
+          ? blueprint.subagents.map((sa) => {
+              const removedSet = unboundMcpsByAgent.get(sa.id);
+              if (!removedSet) return sa;
+              return {
+                ...sa,
+                mcp_servers: (sa.mcp_servers || []).filter((m) => !removedSet.has(m)),
+              };
+            })
+          : blueprint.subagents,
+        hooks: hookBindingsChanged
+          ? blueprint.hooks.map((hk) =>
+              unboundHookIds.has(hk.id) ? { ...hk, target_agent: "*" } : hk
+            )
+          : blueprint.hooks,
         topology: {
           ...blueprint.topology,
           edges: [...workflowEdges, ...skillEdges],
@@ -717,6 +1049,10 @@ export const ArchitectureCanvas: React.FC<Props> = ({
               ? "#6366f1"
               : n.data?.nodeType === "subagent"
               ? "#06b6d4"
+              : n.data?.nodeType === "mcp"
+              ? "#a855f7"
+              : n.data?.nodeType === "hook"
+              ? "#f59e0b"
               : "#10b981"
           }
           maskColor="rgba(2, 6, 23, 0.75)"

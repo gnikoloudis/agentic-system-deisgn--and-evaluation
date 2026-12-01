@@ -30,7 +30,18 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "./api";
-import { ArchitectureCanvas } from "./components/ArchitectureCanvas";
+import {
+  ArchitectureCanvas,
+  makeCanvasNodeKey,
+  parseCanvasNodeKey,
+} from "./components/ArchitectureCanvas";
+import { AgentMcpConfigPanel } from "./components/AgentMcpConfigPanel";
+import { CreateAgentModal } from "./components/CreateAgentModal";
+import {
+  type ParsedMcpServerSpec,
+  formatMcpServersJson,
+  parseMcpServersPayload,
+} from "./utils/mcpJson";
 import type {
   ABComparisonResponse,
   AdvisorSuggestion,
@@ -39,6 +50,7 @@ import type {
   CompilationResult,
   HarnessModelsConfig,
   HarnessType,
+  MCPCatalogItem,
   MCPServerSpec,
   PreflightCheckResponse,
   RunMode,
@@ -50,275 +62,13 @@ import type {
 
 type ActiveTab = "studio" | "tasks" | "runner" | "evaluation" | "compare" | "advisor";
 
+const AVAILABLE_AGENT_TOOLS = ["read", "write", "edit", "grep", "glob", "bash", "subagent"] as const;
+
 const HARNESS_LABELS: Record<HarnessType, { name: string; badge: string }> = {
   claude_code: { name: "Claude Code", badge: "CLAUDE.md + .claude/agents" },
   antigravity: { name: "Antigravity (AGY)", badge: ".agent/rules + .agent/agents" },
   opencode: { name: "OpenCode", badge: "AGENTS.md + opencode.json" },
 };
-
-type ParsedMcpServerSpec = MCPServerSpec & { _hasExplicitDescription: boolean };
-
-const MCP_PATH_PLACEHOLDER_RE = /^(\/path\/to\/[a-z0-9._-]+|<path-to-[a-z0-9._-]+>|<workspace>|<project-dir>)$/i;
-
-function stripJsonCommentsAndTrailingCommas(raw: string): string {
-  // Pass 1: strip // line comments and /* ... */ block comments only outside string literals
-  let withoutComments = "";
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    const next = i + 1 < raw.length ? raw[i + 1] : "";
-    if (inString) {
-      withoutComments += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      withoutComments += ch;
-    } else if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < raw.length && raw[i] !== "\n") {
-        i++;
-      }
-      if (i < raw.length && raw[i] === "\n") {
-        withoutComments += "\n";
-      }
-    } else if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
-        i++;
-      }
-      i += 1;
-    } else {
-      withoutComments += ch;
-    }
-  }
-
-  // Pass 2: strip trailing commas before } or ] only outside string literals
-  let cleaned = "";
-  inString = false;
-  escaped = false;
-  for (let i = 0; i < withoutComments.length; i++) {
-    const ch = withoutComments[i];
-    if (inString) {
-      cleaned += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-    } else if (ch === ",") {
-      let j = i + 1;
-      while (j < withoutComments.length && /\s/.test(withoutComments[j])) {
-        j++;
-      }
-      if (j < withoutComments.length && (withoutComments[j] === "}" || withoutComments[j] === "]")) {
-        continue;
-      }
-      cleaned += ch;
-    } else {
-      cleaned += ch;
-    }
-  }
-  return cleaned.trim();
-}
-
-function parseJsonLenient(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error('MCP JSON is empty. Expected {"mcpServers": { ... }}.');
-  }
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    try {
-      return JSON.parse(stripJsonCommentsAndTrailingCommas(trimmed));
-    } catch (err: unknown) {
-      const baseMsg = err instanceof Error ? err.message : "Invalid JSON syntax";
-      const hasUnescapedWinPath =
-        /[A-Za-z]:\\(?!\\)/.test(trimmed) ||
-        /(?:^|[^\\])(?:\\\\)*\\(?![\\/"bfnrtu])/.test(trimmed);
-      if (hasUnescapedWinPath) {
-        throw new Error(
-          `${baseMsg} — Hint: Windows paths in JSON require escaped backslashes (\\\\) or forward slashes (/).`
-        );
-      }
-      throw new Error(baseMsg);
-    }
-  }
-}
-
-function toStandardMcpEntry(srv: MCPServerSpec): Record<string, unknown> {
-  if (srv.transport === "sse" || srv.transport === "http") {
-    return {
-      type: srv.transport,
-      url: srv.url || "",
-      ...(srv.headers && Object.keys(srv.headers).length > 0 ? { headers: srv.headers } : {}),
-      ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
-    };
-  }
-  return {
-    command: srv.command || "npx",
-    args: srv.args || [],
-    ...(srv.cwd && srv.cwd.trim() ? { cwd: srv.cwd.trim() } : {}),
-    ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
-  };
-}
-
-function formatMcpServersJson(servers: MCPServerSpec[]): string {
-  return JSON.stringify(
-    {
-      mcpServers: Object.fromEntries(servers.map((s) => [s.id, toStandardMcpEntry(s)])),
-    },
-    null,
-    2
-  );
-}
-
-function parseMcpServersPayload(
-  rawJson: string,
-  opts: { autoReplacePathPlaceholder: boolean; fallbackServerId?: string }
-): ParsedMcpServerSpec[] {
-  const parsed = parseJsonLenient(rawJson);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error('Expected a JSON object such as {"mcpServers": { ... }}.');
-  }
-  const rootObj = parsed as Record<string, unknown>;
-
-  let rawServersObj: Record<string, unknown>;
-  if (rootObj.mcpServers && typeof rootObj.mcpServers === "object" && !Array.isArray(rootObj.mcpServers)) {
-    rawServersObj = rootObj.mcpServers as Record<string, unknown>;
-  } else if (rootObj.mcp && typeof rootObj.mcp === "object" && !Array.isArray(rootObj.mcp)) {
-    rawServersObj = rootObj.mcp as Record<string, unknown>;
-  } else if (
-    opts.fallbackServerId &&
-    (typeof rootObj.command === "string" ||
-      Array.isArray(rootObj.command) ||
-      typeof rootObj.url === "string" ||
-      typeof rootObj.serverUrl === "string")
-  ) {
-    rawServersObj = { [opts.fallbackServerId]: rootObj };
-  } else {
-    rawServersObj = rootObj;
-  }
-
-  const entries = Object.entries(rawServersObj).filter(
-    ([, val]) => val && typeof val === "object" && !Array.isArray(val)
-  ) as Array<[string, Record<string, unknown>]>;
-
-  if (entries.length === 0) {
-    throw new Error("No MCP server entries found inside the JSON object.");
-  }
-
-  const deduped = new Map<string, ParsedMcpServerSpec>();
-  for (const [rawId, cfg] of entries) {
-    const id = rawId.trim().replace(/\s+/g, "-");
-    if (!id) continue;
-
-    const urlVal =
-      typeof cfg.url === "string"
-        ? cfg.url.trim()
-        : typeof cfg.serverUrl === "string"
-          ? cfg.serverUrl.trim()
-          : undefined;
-    const rawType =
-      typeof cfg.type === "string"
-        ? cfg.type.toLowerCase().trim()
-        : typeof cfg.transport === "string"
-          ? cfg.transport.toLowerCase().trim()
-          : "";
-    const transport: "stdio" | "sse" | "http" =
-      rawType === "sse"
-        ? "sse"
-        : rawType === "http"
-          ? "http"
-          : rawType === "stdio" || rawType === "local"
-            ? "stdio"
-            : urlVal || rawType === "remote"
-              ? "sse"
-              : "stdio";
-
-    let command: string | undefined = typeof cfg.command === "string" ? cfg.command : undefined;
-    let args: string[] = Array.isArray(cfg.args) ? cfg.args.map((a) => String(a)) : [];
-    if (Array.isArray(cfg.command) && cfg.command.length > 0) {
-      command = String(cfg.command[0]);
-      args = cfg.command.slice(1).map((a) => String(a));
-    }
-    if (opts.autoReplacePathPlaceholder) {
-      args = args.map((a) => (MCP_PATH_PLACEHOLDER_RE.test(a.trim()) ? "${WORKSPACE}" : a));
-    }
-
-    let cwd: string | undefined =
-      typeof cfg.cwd === "string" && cfg.cwd.trim() ? cfg.cwd.trim() : undefined;
-    if (cwd && opts.autoReplacePathPlaceholder && MCP_PATH_PLACEHOLDER_RE.test(cwd)) {
-      cwd = "${WORKSPACE}";
-    }
-
-    const rawEnv =
-      (cfg.env && typeof cfg.env === "object" && !Array.isArray(cfg.env) ? cfg.env : null) ||
-      (cfg.environment && typeof cfg.environment === "object" && !Array.isArray(cfg.environment)
-        ? cfg.environment
-        : null);
-    const env: Record<string, string> = {};
-    if (rawEnv) {
-      Object.entries(rawEnv as Record<string, unknown>).forEach(([k, v]) => {
-        if (k.trim()) env[k.trim()] = String(v ?? "");
-      });
-    }
-
-    const rawHeaders =
-      cfg.headers && typeof cfg.headers === "object" && !Array.isArray(cfg.headers)
-        ? cfg.headers
-        : null;
-    const headers: Record<string, string> = {};
-    if (rawHeaders) {
-      Object.entries(rawHeaders as Record<string, unknown>).forEach(([k, v]) => {
-        if (k.trim()) headers[k.trim()] = String(v ?? "");
-      });
-    }
-
-    const hasExplicitDescription =
-      typeof cfg.description === "string" && cfg.description.trim().length > 0;
-    const description = hasExplicitDescription
-      ? (cfg.description as string).trim()
-      : transport === "stdio"
-        ? `Stdio MCP server (${command || "npx"} ${args.slice(0, 2).join(" ")})`.trim()
-        : `Remote MCP server (${urlVal || transport})`;
-
-    deduped.set(id, {
-      id,
-      description,
-      transport,
-      command: transport === "stdio" ? command || "npx" : undefined,
-      args: transport === "stdio" ? args : [],
-      cwd: transport === "stdio" ? cwd : undefined,
-      url: transport !== "stdio" ? urlVal || "" : undefined,
-      headers: transport !== "stdio" ? headers : {},
-      env,
-      _hasExplicitDescription: hasExplicitDescription,
-    });
-  }
-
-  const results = Array.from(deduped.values());
-  if (results.length === 0) {
-    throw new Error("Could not parse any valid MCP server IDs.");
-  }
-  return results;
-}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
@@ -335,7 +85,10 @@ export default function App() {
   const [blueprints, setBlueprints] = useState<AgentArchitecture[]>([]);
   const [selectedBlueprint, setSelectedBlueprint] = useState<AgentArchitecture | null>(null);
   const [rawYaml, setRawYaml] = useState<string>("");
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>("root_orchestrator");
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [focusedAgentMcpId, setFocusedAgentMcpId] = useState<string | null>(null);
+  const [mcpCatalog, setMcpCatalog] = useState<MCPCatalogItem[]>([]);
+  const [showCreateAgentModal, setShowCreateAgentModal] = useState<boolean>(false);
   const [studioRightPanel, setStudioRightPanel] = useState<
     "inspector" | "commands" | "yaml" | "compiled" | "models"
   >("inspector");
@@ -561,20 +314,25 @@ export default function App() {
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [bps, tks, rns, hStatus, hModels, activeStatus, fetchedAppCfg] = await Promise.all([
-        api.listBlueprints(),
-        api.listTasks(),
-        api.listRuns(),
-        api.getHarnessStatus(),
-        api.getHarnessModels(),
-        api.getActiveRun().catch(() => ({ has_active_run: false, active_run: null })),
-        api.getAppConfig().catch(() => null),
-      ]);
+      const [bps, tks, rns, hStatus, hModels, activeStatus, fetchedAppCfg, fetchedMcpCatalog] =
+        await Promise.all([
+          api.listBlueprints(),
+          api.listTasks(),
+          api.listRuns(),
+          api.getHarnessStatus(),
+          api.getHarnessModels(),
+          api.getActiveRun().catch(() => ({ has_active_run: false, active_run: null })),
+          api.getAppConfig().catch(() => null),
+          api
+            .getMcpCatalog()
+            .catch(() => ({ mcp_servers: [], presets_count: 0, host_detected_count: 0 })),
+        ]);
       setBlueprints(bps);
       setTasks(tks);
       setRuns(rns);
       setHarnessStatus(hStatus);
       setHarnessModels(hModels);
+      setMcpCatalog(fetchedMcpCatalog.mcp_servers || []);
       if (fetchedAppCfg) {
         setAppConfig(fetchedAppCfg);
         setRunHarness(fetchedAppCfg.target_harness);
@@ -595,6 +353,7 @@ export default function App() {
         const full = await api.getBlueprint(defaultBp.metadata.id);
         setSelectedBlueprint(full.blueprint);
         setRawYaml(full.raw_yaml);
+        setSelectedNodeId(makeCanvasNodeKey("orchestrator", full.blueprint.orchestrator.id));
       }
       if (tks.length > 0) {
         let savedTaskId: string | null = null;
@@ -819,7 +578,8 @@ export default function App() {
       latestBlueprintRef.current = res.blueprint;
       setSelectedBlueprint(res.blueprint);
       setRawYaml(res.raw_yaml);
-      setSelectedNodeId(res.blueprint.orchestrator.id);
+      setFocusedAgentMcpId(null);
+      setSelectedNodeId(makeCanvasNodeKey("orchestrator", res.blueprint.orchestrator.id));
       setSaveStatus("saved");
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Error loading blueprint", "err");
@@ -984,7 +744,16 @@ export default function App() {
 
   const handleAddSubagent = () => {
     if (!selectedBlueprint) return;
-    const nextIdx = selectedBlueprint.subagents.length + 1;
+    let nextIdx = selectedBlueprint.subagents.length + 1;
+    const takenIds = new Set([
+      selectedBlueprint.orchestrator.id,
+      ...selectedBlueprint.subagents.map((s) => s.id),
+      ...selectedBlueprint.skills.map((sk) => sk.id),
+      ...selectedBlueprint.hooks.map((h) => h.id),
+    ]);
+    while (takenIds.has(`specialist_${nextIdx}`)) {
+      nextIdx += 1;
+    }
     const newId = `specialist_${nextIdx}`;
     const newSubagent: SubagentSpec = {
       id: newId,
@@ -993,6 +762,7 @@ export default function App() {
       model: "coding",
       system_prompt: `You are ${newId}. Execute your delegated responsibility cleanly and return a concise summary.`,
       tools: ["read", "write", "edit", "grep", "glob", "bash"],
+      mcp_servers: [],
       permissions: {
         allow_shell: true,
         allow_write: true,
@@ -1003,6 +773,8 @@ export default function App() {
       max_turns: 15,
     };
     const nextOrder = selectedBlueprint.topology.edges.length + 1;
+    const mcpCollides = (selectedBlueprint.mcp_servers || []).some((m) => m.id === newId);
+    const layoutKey = mcpCollides ? makeCanvasNodeKey("subagent", newId) : newId;
     const updated: AgentArchitecture = {
       ...selectedBlueprint,
       subagents: [...selectedBlueprint.subagents, newSubagent],
@@ -1024,12 +796,13 @@ export default function App() {
       visual_layout: {
         nodes: {
           ...selectedBlueprint.visual_layout.nodes,
-          [newId]: { x: 140 + selectedBlueprint.subagents.length * 260, y: 240 },
+          [layoutKey]: { x: 140 + selectedBlueprint.subagents.length * 260, y: 240 },
         },
       },
     };
     handleCanvasBlueprintChange(updated);
-    setSelectedNodeId(newId);
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(makeCanvasNodeKey("subagent", newId));
   };
 
   const handleAddGuardrailHook = () => {
@@ -1056,7 +829,8 @@ export default function App() {
       },
     };
     handleCanvasBlueprintChange(updated);
-    setSelectedNodeId(newId);
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(makeCanvasNodeKey("hook", newId));
   };
 
   const sanitizeSlug = (raw: string) =>
@@ -1085,9 +859,25 @@ export default function App() {
     }
 
     const nextLayoutNodes = { ...selectedBlueprint.visual_layout.nodes };
-    if (nextLayoutNodes[oldId]) {
-      nextLayoutNodes[candidate] = nextLayoutNodes[oldId];
-      delete nextLayoutNodes[oldId];
+    const oldPrefixed = makeCanvasNodeKey(kind, oldId);
+    const newPrefixed = makeCanvasNodeKey(kind, candidate);
+    const oldSharedWithOther =
+      (selectedBlueprint.mcp_servers || []).some((m) => m.id === oldId) ||
+      selectedBlueprint.skills.some((sk) => sk.id === oldId) ||
+      selectedBlueprint.hooks.some((h) => h.id === oldId);
+    const candidateCollidesMcp = (selectedBlueprint.mcp_servers || []).some(
+      (m) => m.id === candidate
+    );
+    const destKey = candidateCollidesMcp ? newPrefixed : candidate;
+
+    if (nextLayoutNodes[oldPrefixed]) {
+      nextLayoutNodes[destKey] = nextLayoutNodes[oldPrefixed];
+      delete nextLayoutNodes[oldPrefixed];
+    } else if (nextLayoutNodes[oldId]) {
+      nextLayoutNodes[destKey] = nextLayoutNodes[oldId];
+      if (!oldSharedWithOther) {
+        delete nextLayoutNodes[oldId];
+      }
     }
 
     const updated: AgentArchitecture = {
@@ -1124,7 +914,7 @@ export default function App() {
     };
 
     handleCanvasBlueprintChange(updated);
-    setSelectedNodeId(candidate);
+    setSelectedNodeId(makeCanvasNodeKey(kind, candidate));
     notify(`Renamed ${kind} ID '${oldId}' → '${candidate}'`);
   };
 
@@ -1144,9 +934,15 @@ export default function App() {
     const finalId = takenIds.has(candidate) ? oldId : candidate;
 
     const nextLayoutNodes = { ...selectedBlueprint.visual_layout.nodes };
-    if (finalId !== oldId && nextLayoutNodes[oldId]) {
-      nextLayoutNodes[finalId] = nextLayoutNodes[oldId];
-      delete nextLayoutNodes[oldId];
+    const oldPrefixed = makeCanvasNodeKey("skill", oldId);
+    if (finalId !== oldId) {
+      if (nextLayoutNodes[oldPrefixed]) {
+        nextLayoutNodes[finalId] = nextLayoutNodes[oldPrefixed];
+        delete nextLayoutNodes[oldPrefixed];
+      } else if (nextLayoutNodes[oldId]) {
+        nextLayoutNodes[finalId] = nextLayoutNodes[oldId];
+        delete nextLayoutNodes[oldId];
+      }
     }
 
     const updated: AgentArchitecture = {
@@ -1175,7 +971,7 @@ export default function App() {
     };
     handleCanvasBlueprintChange(updated);
     if (finalId !== oldId) {
-      setSelectedNodeId(finalId);
+      setSelectedNodeId(makeCanvasNodeKey("skill", finalId));
     }
   };
 
@@ -1207,7 +1003,8 @@ export default function App() {
       },
     };
     handleCanvasBlueprintChange(updated);
-    setSelectedNodeId(newId);
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(makeCanvasNodeKey("skill", newId));
   };
 
   const handleDuplicateBlueprint = async () => {
@@ -1388,15 +1185,53 @@ export default function App() {
     }
   };
 
-  // Helper to inspect currently selected node on the canvas
-  const selectedSubagent = selectedBlueprint?.subagents.find((s) => s.id === selectedNodeId);
-  const selectedSkill = selectedBlueprint?.skills.find((sk) => sk.id === selectedNodeId);
-  const selectedHook = selectedBlueprint?.hooks.find((h) => h.id === selectedNodeId);
-  const selectedMcpServer = (selectedBlueprint?.mcp_servers || []).find(
-    (m) => m.id === selectedNodeId
+  // Helper to inspect currently selected node on the canvas (strictly mutually exclusive across kinds)
+  const parsedSelection = selectedNodeId ? parseCanvasNodeKey(selectedNodeId) : null;
+  const selectedSubagent = selectedBlueprint
+    ? parsedSelection?.kind === "subagent"
+      ? selectedBlueprint.subagents.find((s) => s.id === parsedSelection.id)
+      : parsedSelection?.kind === null && parsedSelection.id !== selectedBlueprint.orchestrator.id
+        ? selectedBlueprint.subagents.find((s) => s.id === parsedSelection.id)
+        : undefined
+    : undefined;
+  const selectedSkill = selectedBlueprint
+    ? parsedSelection?.kind === "skill"
+      ? selectedBlueprint.skills.find((sk) => sk.id === parsedSelection.id)
+      : parsedSelection?.kind === null &&
+          parsedSelection.id !== selectedBlueprint.orchestrator.id &&
+          !selectedSubagent
+        ? selectedBlueprint.skills.find((sk) => sk.id === parsedSelection.id)
+        : undefined
+    : undefined;
+  const selectedHook = selectedBlueprint
+    ? parsedSelection?.kind === "hook"
+      ? selectedBlueprint.hooks.find((h) => h.id === parsedSelection.id)
+      : parsedSelection?.kind === null &&
+          parsedSelection.id !== selectedBlueprint.orchestrator.id &&
+          !selectedSubagent &&
+          !selectedSkill
+        ? selectedBlueprint.hooks.find((h) => h.id === parsedSelection.id)
+        : undefined
+    : undefined;
+  const selectedMcpServer = selectedBlueprint
+    ? parsedSelection?.kind === "mcp"
+      ? (selectedBlueprint.mcp_servers || []).find((m) => m.id === parsedSelection.id)
+      : parsedSelection?.kind === null &&
+          parsedSelection.id !== selectedBlueprint.orchestrator.id &&
+          !selectedSubagent &&
+          !selectedSkill &&
+          !selectedHook
+        ? (selectedBlueprint.mcp_servers || []).find((m) => m.id === parsedSelection.id)
+        : undefined
+    : undefined;
+  const isOrchestratorSelected = Boolean(
+    selectedBlueprint &&
+      (!selectedNodeId ||
+        parsedSelection?.kind === "orchestrator" ||
+        (parsedSelection?.kind === null &&
+          parsedSelection.id === selectedBlueprint.orchestrator.id) ||
+        (!selectedSubagent && !selectedSkill && !selectedHook && !selectedMcpServer))
   );
-  const isOrchestratorSelected =
-    !selectedNodeId || selectedNodeId === selectedBlueprint?.orchestrator.id;
 
   const selectedMcpEnvKey = JSON.stringify(selectedMcpServer?.env || {});
   const selectedMcpHeadersKey = JSON.stringify(selectedMcpServer?.headers || {});
@@ -1458,6 +1293,11 @@ export default function App() {
       headers: {},
       env: {},
     };
+    const agentIds = new Set([
+      selectedBlueprint.orchestrator.id,
+      ...selectedBlueprint.subagents.map((s) => s.id),
+    ]);
+    const layoutKey = agentIds.has(newId) ? makeCanvasNodeKey("mcp", newId) : newId;
     const updated: AgentArchitecture = {
       ...selectedBlueprint,
       mcp_servers: [...existing, newServer],
@@ -1476,16 +1316,114 @@ export default function App() {
       visual_layout: {
         nodes: {
           ...selectedBlueprint.visual_layout.nodes,
-          [newId]: { x: 680, y: 300 + existing.length * 130 },
+          [layoutKey]: { x: 680, y: 300 + existing.length * 130 },
         },
       },
     };
     handleCanvasBlueprintChange(updated);
-    setSelectedNodeId(newId);
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(makeCanvasNodeKey("mcp", newId));
     notify(
       assignToAgentId
         ? `Added MCP server '${newId}' and assigned it to '${assignToAgentId}'`
         : `Added MCP server '${newId}'`
+    );
+  };
+
+  const handleCreateAgentWithMcp = ({
+    subagent,
+    newOrUpdatedMcps,
+    connectFromOrchestrator,
+  }: {
+    subagent: SubagentSpec;
+    newOrUpdatedMcps: MCPServerSpec[];
+    connectFromOrchestrator: boolean;
+  }) => {
+    const bp = latestBlueprintRef.current || selectedBlueprint;
+    if (!bp) return;
+
+    const existingMcps = [...(bp.mcp_servers || [])];
+    const mcpMap = new Map(existingMcps.map((m) => [m.id, m]));
+    const nextMcps = [...existingMcps];
+    newOrUpdatedMcps.forEach((srv) => {
+      if (mcpMap.has(srv.id)) {
+        const idx = nextMcps.findIndex((m) => m.id === srv.id);
+        if (idx >= 0) nextMcps[idx] = srv;
+      } else {
+        nextMcps.push(srv);
+      }
+      mcpMap.set(srv.id, srv);
+    });
+
+    const nextAgentIds = new Set([
+      bp.orchestrator.id,
+      ...bp.subagents.map((s) => s.id),
+      subagent.id,
+    ]);
+    const nextMcpIds = new Set(nextMcps.map((m) => m.id));
+    const nextLayoutNodes = { ...(bp.visual_layout?.nodes || {}) };
+
+    const subagentPos = { x: 100 + bp.subagents.length * 290, y: 260 };
+    const subagentLayoutKey = nextMcpIds.has(subagent.id)
+      ? makeCanvasNodeKey("subagent", subagent.id)
+      : subagent.id;
+    nextLayoutNodes[subagentLayoutKey] = subagentPos;
+
+    if (
+      nextMcpIds.has(subagent.id) &&
+      nextLayoutNodes[subagent.id] &&
+      !nextLayoutNodes[makeCanvasNodeKey("mcp", subagent.id)]
+    ) {
+      nextLayoutNodes[makeCanvasNodeKey("mcp", subagent.id)] = nextLayoutNodes[subagent.id];
+      delete nextLayoutNodes[subagent.id];
+    }
+
+    newOrUpdatedMcps.forEach((srv, idx) => {
+      const mcpKey = nextAgentIds.has(srv.id) ? makeCanvasNodeKey("mcp", srv.id) : srv.id;
+      if (!nextLayoutNodes[mcpKey] && !nextLayoutNodes[makeCanvasNodeKey("mcp", srv.id)]) {
+        nextLayoutNodes[mcpKey] =
+          srv.id === subagent.id
+            ? { x: subagentPos.x + 310, y: subagentPos.y + 80 }
+            : { x: 680, y: 300 + (existingMcps.length + idx) * 130 };
+      }
+    });
+
+    const nextOrder = bp.topology.edges.length + 1;
+    const nextEdges = connectFromOrchestrator
+      ? [
+          ...bp.topology.edges,
+          {
+            id: `e_${subagent.id}`,
+            source: bp.orchestrator.id,
+            target: subagent.id,
+            condition: `Step ${nextOrder}: Delegate to ${subagent.id}`,
+            order: nextOrder,
+            required: true,
+            max_loops: 1,
+          },
+        ]
+      : bp.topology.edges;
+
+    handleCanvasBlueprintChange({
+      ...bp,
+      subagents: [...bp.subagents, subagent],
+      mcp_servers: nextMcps,
+      topology: {
+        ...bp.topology,
+        edges: nextEdges,
+      },
+      visual_layout: { nodes: nextLayoutNodes },
+    });
+
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(makeCanvasNodeKey("subagent", subagent.id));
+    setStudioRightPanel("inspector");
+    setShowCreateAgentModal(false);
+    notify(
+      `Created subagent '${subagent.id}'` +
+        ((subagent.mcp_servers || []).length > 0
+          ? ` with MCP(s): ${(subagent.mcp_servers || []).join(", ")}`
+          : "")
     );
   };
 
@@ -1528,10 +1466,27 @@ export default function App() {
       notify(`MCP server ID '${candidate}' already exists.`, "err");
       return;
     }
+    const agentIds = new Set([
+      selectedBlueprint.orchestrator.id,
+      ...selectedBlueprint.subagents.map((s) => s.id),
+    ]);
+    const otherNodeUsesOldId =
+      agentIds.has(oldId) ||
+      selectedBlueprint.skills.some((sk) => sk.id === oldId) ||
+      selectedBlueprint.hooks.some((h) => h.id === oldId);
     const nextLayout = { ...selectedBlueprint.visual_layout.nodes };
-    if (nextLayout[oldId]) {
-      nextLayout[candidate] = nextLayout[oldId];
-      delete nextLayout[oldId];
+    const oldPrefixed = makeCanvasNodeKey("mcp", oldId);
+    const destKey = agentIds.has(candidate)
+      ? makeCanvasNodeKey("mcp", candidate)
+      : candidate;
+    if (nextLayout[oldPrefixed]) {
+      nextLayout[destKey] = nextLayout[oldPrefixed];
+      delete nextLayout[oldPrefixed];
+    } else if (nextLayout[oldId]) {
+      nextLayout[destKey] = nextLayout[oldId];
+      if (!otherNodeUsesOldId) {
+        delete nextLayout[oldId];
+      }
     }
     handleCanvasBlueprintChange({
       ...selectedBlueprint,
@@ -1548,14 +1503,22 @@ export default function App() {
       })),
       visual_layout: { nodes: nextLayout },
     });
-    setSelectedNodeId(candidate);
+    setSelectedNodeId(makeCanvasNodeKey("mcp", candidate));
     notify(`Renamed MCP server '${oldId}' → '${candidate}'`);
   };
 
   const deleteMcpServer = (mcpId: string) => {
     if (!selectedBlueprint) return;
+    const otherNodeUsesId =
+      selectedBlueprint.orchestrator.id === mcpId ||
+      selectedBlueprint.subagents.some((s) => s.id === mcpId) ||
+      selectedBlueprint.skills.some((sk) => sk.id === mcpId) ||
+      selectedBlueprint.hooks.some((h) => h.id === mcpId);
     const nextLayout = { ...selectedBlueprint.visual_layout.nodes };
-    delete nextLayout[mcpId];
+    delete nextLayout[makeCanvasNodeKey("mcp", mcpId)];
+    if (!otherNodeUsesId) {
+      delete nextLayout[mcpId];
+    }
     handleCanvasBlueprintChange({
       ...selectedBlueprint,
       mcp_servers: (selectedBlueprint.mcp_servers || []).filter((m) => m.id !== mcpId),
@@ -1569,8 +1532,8 @@ export default function App() {
       })),
       visual_layout: { nodes: nextLayout },
     });
-    if (selectedNodeId === mcpId) {
-      setSelectedNodeId(selectedBlueprint.orchestrator.id);
+    if (selectedMcpServer?.id === mcpId) {
+      setSelectedNodeId(makeCanvasNodeKey("orchestrator", selectedBlueprint.orchestrator.id));
     }
     notify(`Deleted MCP server '${mcpId}'`);
   };
@@ -1590,6 +1553,12 @@ export default function App() {
     const existingServers = [...(bp.mcp_servers || [])];
     const existingById = new Map(existingServers.map((m) => [m.id, m]));
     const nextLayout = { ...(bp.visual_layout?.nodes || {}) };
+    const agentIdsSet = new Set([
+      bp.orchestrator.id,
+      ...bp.subagents.map((s) => s.id),
+    ]);
+    const mcpLayoutKey = (id: string) =>
+      agentIdsSet.has(id) ? makeCanvasNodeKey("mcp", id) : id;
 
     const toCleanSpec = (incoming: ParsedMcpServerSpec): MCPServerSpec => {
       const { _hasExplicitDescription, ...rest } = incoming;
@@ -1615,7 +1584,9 @@ export default function App() {
       const sourceId = options.sourceServerId;
       const sourceIdx = existingServers.findIndex((m) => m.id === sourceId);
       const sourceInIncoming = incomingIdSet.has(sourceId);
-      const sourcePos = nextLayout[sourceId];
+      const sourcePos =
+        nextLayout[makeCanvasNodeKey("mcp", sourceId)] ||
+        (!agentIdsSet.has(sourceId) ? nextLayout[sourceId] : undefined);
 
       if (sourceIdx >= 0) {
         const before = existingServers
@@ -1633,16 +1604,20 @@ export default function App() {
       }
 
       if (!sourceInIncoming) {
-        delete nextLayout[sourceId];
+        delete nextLayout[makeCanvasNodeKey("mcp", sourceId)];
+        if (!agentIdsSet.has(sourceId)) {
+          delete nextLayout[sourceId];
+        }
       }
       appliedIncoming.forEach((srv, idx) => {
-        if (!nextLayout[srv.id]) {
+        const key = mcpLayoutKey(srv.id);
+        if (!nextLayout[key] && !nextLayout[makeCanvasNodeKey("mcp", srv.id)]) {
           if (idx === 0 && sourcePos && !sourceInIncoming) {
-            nextLayout[srv.id] = sourcePos;
+            nextLayout[key] = sourcePos;
           } else if (sourcePos) {
-            nextLayout[srv.id] = { x: sourcePos.x, y: sourcePos.y + idx * 125 };
+            nextLayout[key] = { x: sourcePos.x, y: sourcePos.y + idx * 125 };
           } else {
-            nextLayout[srv.id] = { x: 700, y: 260 + idx * 125 };
+            nextLayout[key] = { x: 700, y: 260 + idx * 125 };
           }
         }
       });
@@ -1674,17 +1649,26 @@ export default function App() {
       const removedIdSet = new Set(removedServers.map((m) => m.id));
       const newIds = appliedIds.filter((id) => !existingById.has(id));
       const singleRemovedPos =
-        removedServers.length === 1 ? nextLayout[removedServers[0].id] : undefined;
+        removedServers.length === 1
+          ? nextLayout[makeCanvasNodeKey("mcp", removedServers[0].id)] ||
+            (!agentIdsSet.has(removedServers[0].id)
+              ? nextLayout[removedServers[0].id]
+              : undefined)
+          : undefined;
 
       for (const removed of removedServers) {
-        delete nextLayout[removed.id];
+        delete nextLayout[makeCanvasNodeKey("mcp", removed.id)];
+        if (!agentIdsSet.has(removed.id)) {
+          delete nextLayout[removed.id];
+        }
       }
       appliedIncoming.forEach((srv, idx) => {
-        if (!nextLayout[srv.id]) {
+        const key = mcpLayoutKey(srv.id);
+        if (!nextLayout[key] && !nextLayout[makeCanvasNodeKey("mcp", srv.id)]) {
           if (idx === 0 && singleRemovedPos) {
-            nextLayout[srv.id] = singleRemovedPos;
+            nextLayout[key] = singleRemovedPos;
           } else {
-            nextLayout[srv.id] = { x: 700, y: 260 + idx * 125 };
+            nextLayout[key] = { x: 700, y: 260 + idx * 125 };
           }
         }
       });
@@ -1720,8 +1704,9 @@ export default function App() {
           nextServers[existingIdx] = srv;
         } else {
           nextServers.push(srv);
-          if (!nextLayout[srv.id]) {
-            nextLayout[srv.id] = { x: 700, y: 260 + (nextServers.length - 1 + idx) * 125 };
+          const key = mcpLayoutKey(srv.id);
+          if (!nextLayout[key] && !nextLayout[makeCanvasNodeKey("mcp", srv.id)]) {
+            nextLayout[key] = { x: 700, y: 260 + (nextServers.length - 1 + idx) * 125 };
           }
         }
       });
@@ -1746,11 +1731,16 @@ export default function App() {
       visual_layout: { nodes: nextLayout },
     });
 
-    if (
-      options.selectFirst ||
-      (selectedNodeId && !nextServers.some((m) => m.id === selectedNodeId) && existingById.has(selectedNodeId))
-    ) {
-      setSelectedNodeId(appliedIds[0]);
+    const parsedSel = selectedNodeId ? parseCanvasNodeKey(selectedNodeId) : null;
+    const isSelectedMcpRemoved = Boolean(
+      parsedSel &&
+        (parsedSel.kind === "mcp" || parsedSel.kind === null) &&
+        !nextServers.some((m) => m.id === parsedSel.id) &&
+        existingById.has(parsedSel.id)
+    );
+    if (options.selectFirst || isSelectedMcpRemoved) {
+      setFocusedAgentMcpId(null);
+      setSelectedNodeId(makeCanvasNodeKey("mcp", appliedIds[0]));
     }
     return appliedIds;
   };
@@ -2146,10 +2136,19 @@ export default function App() {
                   <div className="px-3 pb-3 pt-1 grid grid-cols-2 gap-1.5">
                     <button
                       onClick={handleAddSubagent}
-                      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/50 text-cyan-200 text-[11px] font-medium cursor-pointer"
+                      className="flex items-center gap-1 px-2 py-2 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/50 text-cyan-200 text-[11px] font-medium cursor-pointer"
+                      title="Instantly add a blank subagent"
                     >
                       <Plus className="w-3.5 h-3.5 shrink-0" />
                       <span className="truncate">Subagent</span>
+                    </button>
+                    <button
+                      onClick={() => setShowCreateAgentModal(true)}
+                      className="flex items-center gap-1 px-2 py-2 rounded-lg bg-cyan-900/55 hover:bg-cyan-800/70 border border-cyan-500/60 text-cyan-100 text-[11px] font-semibold cursor-pointer"
+                      title="Create a new subagent and configure its MCP servers in one step"
+                    >
+                      <Bot className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">+ Agent + MCP</span>
                     </button>
                     <button
                       onClick={handleAddSkill}
@@ -2330,7 +2329,15 @@ export default function App() {
                   harnessModels={harnessModels}
                   activeAgentId={activeAgentNode}
                   selectedNodeId={selectedNodeId}
-                  onSelectNode={setSelectedNodeId}
+                  onSelectNode={(key) => {
+                    setFocusedAgentMcpId(null);
+                    setSelectedNodeId(key);
+                  }}
+                  onSelectAgentMcp={(agentCanvasKey, mcpId) => {
+                    setSelectedNodeId(agentCanvasKey);
+                    setFocusedAgentMcpId(mcpId);
+                    setStudioRightPanel("inspector");
+                  }}
                   onUpdateBlueprint={handleCanvasBlueprintChange}
                 />
               </div>
@@ -2526,7 +2533,7 @@ export default function App() {
                           💡 {harnessModels?.best_practices?.orchestrator}
                         </div>
                       </div>
-                      <div className="flex items-center gap-4 pt-1">
+                      <div className="flex items-center flex-wrap gap-4 pt-1">
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
                             type="checkbox"
@@ -2565,6 +2572,58 @@ export default function App() {
                           />
                           <span>Allow Direct Shell</span>
                         </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selectedBlueprint.orchestrator.permissions.allow_network}
+                            onChange={(e) =>
+                              handleCanvasBlueprintChange({
+                                ...selectedBlueprint,
+                                orchestrator: {
+                                  ...selectedBlueprint.orchestrator,
+                                  permissions: {
+                                    ...selectedBlueprint.orchestrator.permissions,
+                                    allow_network: e.target.checked,
+                                  },
+                                },
+                              })
+                            }
+                          />
+                          <span>Allow Network</span>
+                        </label>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Allowed Tools</label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {AVAILABLE_AGENT_TOOLS.map((t) => {
+                            const currTools = selectedBlueprint.orchestrator.tools || [];
+                            const active = currTools.includes(t);
+                            return (
+                              <button
+                                key={t}
+                                type="button"
+                                onClick={() =>
+                                  handleCanvasBlueprintChange({
+                                    ...selectedBlueprint,
+                                    orchestrator: {
+                                      ...selectedBlueprint.orchestrator,
+                                      tools: active
+                                        ? currTools.filter((x) => x !== t)
+                                        : [...currTools, t],
+                                    },
+                                  })
+                                }
+                                className={`px-2 py-0.5 rounded border font-mono text-[10px] cursor-pointer ${
+                                  active
+                                    ? "bg-indigo-950/80 border-indigo-500 text-indigo-200 font-semibold"
+                                    : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                                }`}
+                              >
+                                {t}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                       <div>
                         <label className="block text-slate-400 mb-1">System Prompt</label>
@@ -2584,60 +2643,28 @@ export default function App() {
                         />
                       </div>
 
-                      {/* Assigned MCP Servers (CRUD & Assign from Root Orchestrator) */}
-                      <div className="p-2.5 rounded-xl bg-slate-950 border border-purple-800/50 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300">
-                            Connected MCP Servers ({(selectedBlueprint.orchestrator.mcp_servers || []).length}/{(selectedBlueprint.mcp_servers || []).length})
-                          </span>
-                          <button
-                            onClick={() => handleAddMcpServer(selectedBlueprint.orchestrator.id)}
-                            className="px-2 py-0.5 rounded bg-purple-700 hover:bg-purple-600 text-white text-[10px] font-semibold cursor-pointer"
-                          >
-                            + Add &amp; Assign MCP
-                          </button>
-                        </div>
-                        {(selectedBlueprint.mcp_servers || []).length === 0 ? (
-                          <div className="text-[10px] text-slate-400">
-                            No MCP servers in this blueprint yet. Click <strong>+ Add &amp; Assign MCP</strong> to connect one.
-                          </div>
-                        ) : (
-                          <div className="space-y-1">
-                            {(selectedBlueprint.mcp_servers || []).map((srv) => {
-                              const assigned = (selectedBlueprint.orchestrator.mcp_servers || []).includes(srv.id);
-                              return (
-                                <div key={srv.id} className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-900 border border-slate-800">
-                                  <label className="flex items-center gap-2 cursor-pointer min-w-0 flex-1">
-                                    <input
-                                      type="checkbox"
-                                      checked={assigned}
-                                      onChange={() => toggleAgentMcpServer("orchestrator", selectedBlueprint.orchestrator.id, srv.id)}
-                                    />
-                                    <span className="font-mono text-[11px] text-purple-300 truncate">{srv.id}</span>
-                                    <span className="text-[9px] text-slate-400 uppercase">{srv.transport}</span>
-                                  </label>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      onClick={() => setSelectedNodeId(srv.id)}
-                                      className="p-0.5 text-slate-400 hover:text-purple-300 cursor-pointer"
-                                      title={`Edit MCP server '${srv.id}'`}
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      onClick={() => deleteMcpServer(srv.id)}
-                                      className="p-0.5 text-slate-500 hover:text-rose-400 cursor-pointer"
-                                      title={`Delete MCP server '${srv.id}'`}
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                      <AgentMcpConfigPanel
+                        blueprint={selectedBlueprint}
+                        agentKind="orchestrator"
+                        agentId={selectedBlueprint.orchestrator.id}
+                        assignedMcpIds={selectedBlueprint.orchestrator.mcp_servers || []}
+                        catalogMcps={mcpCatalog}
+                        focusedMcpId={focusedAgentMcpId}
+                        onClearFocusedMcp={() => setFocusedAgentMcpId(null)}
+                        onUpdateBlueprint={handleCanvasBlueprintChange}
+                        onFocusMcpNode={(mcpId) => {
+                          setFocusedAgentMcpId(null);
+                          setSelectedNodeId(makeCanvasNodeKey("mcp", mcpId));
+                        }}
+                        onOpenJsonModalForAgent={(agId) => {
+                          setMcpJsonSourceId(null);
+                          setMcpImportMode("merge");
+                          setMcpImportAssignAgents([agId]);
+                          setMcpJsonError(null);
+                          setShowMcpJsonModal(true);
+                        }}
+                        onNotify={notify}
+                      />
                     </div>
                   )}
 
@@ -2649,10 +2676,29 @@ export default function App() {
                         </span>
                         <button
                           onClick={() => {
+                            const nextLayoutNodes = { ...selectedBlueprint.visual_layout.nodes };
+                            delete nextLayoutNodes[makeCanvasNodeKey("subagent", selectedSubagent.id)];
+                            const sharedWithOther =
+                              (selectedBlueprint.mcp_servers || []).some(
+                                (m) => m.id === selectedSubagent.id
+                              ) ||
+                              selectedBlueprint.skills.some((sk) => sk.id === selectedSubagent.id) ||
+                              selectedBlueprint.hooks.some((h) => h.id === selectedSubagent.id);
+                            if (!sharedWithOther) {
+                              delete nextLayoutNodes[selectedSubagent.id];
+                            }
                             const updated: AgentArchitecture = {
                               ...selectedBlueprint,
                               subagents: selectedBlueprint.subagents.filter(
                                 (s) => s.id !== selectedSubagent.id
+                              ),
+                              hooks: selectedBlueprint.hooks.map((h) =>
+                                h.target_agent === selectedSubagent.id
+                                  ? { ...h, target_agent: "*" }
+                                  : h
+                              ),
+                              commands: (selectedBlueprint.commands || []).map((c) =>
+                                c.agent === selectedSubagent.id ? { ...c, agent: null } : c
                               ),
                               topology: {
                                 ...selectedBlueprint.topology,
@@ -2661,9 +2707,13 @@ export default function App() {
                                     e.source !== selectedSubagent.id && e.target !== selectedSubagent.id
                                 ),
                               },
+                              visual_layout: { nodes: nextLayoutNodes },
                             };
                             handleCanvasBlueprintChange(updated);
-                            setSelectedNodeId(selectedBlueprint.orchestrator.id);
+                            setFocusedAgentMcpId(null);
+                            setSelectedNodeId(
+                              makeCanvasNodeKey("orchestrator", selectedBlueprint.orchestrator.id)
+                            );
                           }}
                           className="text-rose-400 hover:text-rose-300 flex items-center gap-1 text-[11px] cursor-pointer"
                         >
@@ -2841,7 +2891,7 @@ export default function App() {
                               : harnessModels?.best_practices?.coding}
                         </div>
                       </div>
-                      <div className="flex items-center gap-4 pt-1">
+                      <div className="flex items-center flex-wrap gap-4 pt-1">
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
                             type="checkbox"
@@ -2888,6 +2938,66 @@ export default function App() {
                           />
                           <span>Allow Bash/Shell</span>
                         </label>
+                        <label className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={selectedSubagent.permissions.allow_network}
+                            onChange={(e) =>
+                              handleCanvasBlueprintChange({
+                                ...selectedBlueprint,
+                                subagents: selectedBlueprint.subagents.map((s) =>
+                                  s.id === selectedSubagent.id
+                                    ? {
+                                      ...s,
+                                      permissions: {
+                                        ...s.permissions,
+                                        allow_network: e.target.checked,
+                                      },
+                                    }
+                                    : s
+                                ),
+                              })
+                            }
+                          />
+                          <span>Allow Network</span>
+                        </label>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Allowed Tools</label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {AVAILABLE_AGENT_TOOLS.map((t) => {
+                            const currTools = selectedSubagent.tools || [];
+                            const active = currTools.includes(t);
+                            return (
+                              <button
+                                key={t}
+                                type="button"
+                                onClick={() =>
+                                  handleCanvasBlueprintChange({
+                                    ...selectedBlueprint,
+                                    subagents: selectedBlueprint.subagents.map((s) =>
+                                      s.id === selectedSubagent.id
+                                        ? {
+                                            ...s,
+                                            tools: active
+                                              ? currTools.filter((x) => x !== t)
+                                              : [...currTools, t],
+                                          }
+                                        : s
+                                    ),
+                                  })
+                                }
+                                className={`px-2 py-0.5 rounded border font-mono text-[10px] cursor-pointer ${
+                                  active
+                                    ? "bg-cyan-950/80 border-cyan-500 text-cyan-200 font-semibold"
+                                    : "bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-700"
+                                }`}
+                              >
+                                {t}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                       <div>
                         <label className="block text-slate-400 mb-1">Subagent System Prompt</label>
@@ -2908,60 +3018,28 @@ export default function App() {
                         />
                       </div>
 
-                      {/* Assigned MCP Servers (CRUD & Assign from Subagent) */}
-                      <div className="p-2.5 rounded-xl bg-slate-950 border border-purple-800/50 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300">
-                            Assigned MCP Servers ({(selectedSubagent.mcp_servers || []).length}/{(selectedBlueprint.mcp_servers || []).length})
-                          </span>
-                          <button
-                            onClick={() => handleAddMcpServer(selectedSubagent.id)}
-                            className="px-2 py-0.5 rounded bg-purple-700 hover:bg-purple-600 text-white text-[10px] font-semibold cursor-pointer"
-                          >
-                            + Add &amp; Assign MCP
-                          </button>
-                        </div>
-                        {(selectedBlueprint.mcp_servers || []).length === 0 ? (
-                          <div className="text-[10px] text-slate-400">
-                            No MCP servers configured yet. Click <strong>+ Add &amp; Assign MCP</strong> to add one for this subagent.
-                          </div>
-                        ) : (
-                          <div className="space-y-1">
-                            {(selectedBlueprint.mcp_servers || []).map((srv) => {
-                              const assigned = (selectedSubagent.mcp_servers || []).includes(srv.id);
-                              return (
-                                <div key={srv.id} className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-900 border border-slate-800">
-                                  <label className="flex items-center gap-2 cursor-pointer min-w-0 flex-1">
-                                    <input
-                                      type="checkbox"
-                                      checked={assigned}
-                                      onChange={() => toggleAgentMcpServer("subagent", selectedSubagent.id, srv.id)}
-                                    />
-                                    <span className="font-mono text-[11px] text-purple-300 truncate">{srv.id}</span>
-                                    <span className="text-[9px] text-slate-400 uppercase">{srv.transport}</span>
-                                  </label>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      onClick={() => setSelectedNodeId(srv.id)}
-                                      className="p-0.5 text-slate-400 hover:text-purple-300 cursor-pointer"
-                                      title={`Edit MCP server '${srv.id}'`}
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                    </button>
-                                    <button
-                                      onClick={() => deleteMcpServer(srv.id)}
-                                      className="p-0.5 text-slate-500 hover:text-rose-400 cursor-pointer"
-                                      title={`Delete MCP server '${srv.id}'`}
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                      <AgentMcpConfigPanel
+                        blueprint={selectedBlueprint}
+                        agentKind="subagent"
+                        agentId={selectedSubagent.id}
+                        assignedMcpIds={selectedSubagent.mcp_servers || []}
+                        catalogMcps={mcpCatalog}
+                        focusedMcpId={focusedAgentMcpId}
+                        onClearFocusedMcp={() => setFocusedAgentMcpId(null)}
+                        onUpdateBlueprint={handleCanvasBlueprintChange}
+                        onFocusMcpNode={(mcpId) => {
+                          setFocusedAgentMcpId(null);
+                          setSelectedNodeId(makeCanvasNodeKey("mcp", mcpId));
+                        }}
+                        onOpenJsonModalForAgent={(agId) => {
+                          setMcpJsonSourceId(null);
+                          setMcpImportMode("merge");
+                          setMcpImportAssignAgents([agId]);
+                          setMcpJsonError(null);
+                          setShowMcpJsonModal(true);
+                        }}
+                        onNotify={notify}
+                      />
                     </div>
                   )}
 
@@ -2973,12 +3051,19 @@ export default function App() {
                         </span>
                         <button
                           onClick={() => {
+                            const nextLayoutNodes = { ...selectedBlueprint.visual_layout.nodes };
+                            delete nextLayoutNodes[makeCanvasNodeKey("skill", selectedSkill.id)];
+                            delete nextLayoutNodes[selectedSkill.id];
                             const updated: AgentArchitecture = {
                               ...selectedBlueprint,
                               skills: selectedBlueprint.skills.filter((sk) => sk.id !== selectedSkill.id),
+                              visual_layout: { nodes: nextLayoutNodes },
                             };
                             handleCanvasBlueprintChange(updated);
-                            setSelectedNodeId(selectedBlueprint.orchestrator.id);
+                            setFocusedAgentMcpId(null);
+                            setSelectedNodeId(
+                              makeCanvasNodeKey("orchestrator", selectedBlueprint.orchestrator.id)
+                            );
                           }}
                           className="text-rose-400 hover:text-rose-300 flex items-center gap-1 text-[11px]"
                         >
@@ -3120,6 +3205,7 @@ export default function App() {
                         <button
                           onClick={() => {
                             const nextLayoutNodes = { ...selectedBlueprint.visual_layout.nodes };
+                            delete nextLayoutNodes[makeCanvasNodeKey("hook", selectedHook.id)];
                             delete nextLayoutNodes[selectedHook.id];
                             const updated: AgentArchitecture = {
                               ...selectedBlueprint,
@@ -3133,7 +3219,10 @@ export default function App() {
                               visual_layout: { nodes: nextLayoutNodes },
                             };
                             handleCanvasBlueprintChange(updated);
-                            setSelectedNodeId(selectedBlueprint.orchestrator.id);
+                            setFocusedAgentMcpId(null);
+                            setSelectedNodeId(
+                              makeCanvasNodeKey("orchestrator", selectedBlueprint.orchestrator.id)
+                            );
                             notify(`Removed guardrail hook '${selectedHook.id}'`);
                           }}
                           className="text-rose-400 hover:text-rose-300 flex items-center gap-1 text-[11px] cursor-pointer"
@@ -7317,6 +7406,17 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {selectedBlueprint && (
+        <CreateAgentModal
+          isOpen={showCreateAgentModal}
+          blueprint={selectedBlueprint}
+          targetHarness={runHarness}
+          harnessModels={harnessModels}
+          catalogMcps={mcpCatalog}
+          onClose={() => setShowCreateAgentModal(false)}
+          onCreateAgent={handleCreateAgentWithMcp}
+        />
       )}
     </div>
   );

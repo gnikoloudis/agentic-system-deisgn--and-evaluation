@@ -213,6 +213,137 @@ class AgentArchitecture(BaseModel):
     topology: TopologySpec = Field(default_factory=TopologySpec)
     visual_layout: VisualLayout = Field(default_factory=VisualLayout)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_inline_agent_mcp_blocks(cls, data: Any) -> Any:
+        """Hoist inline MCP dicts from orchestrator/subagent `mcp_servers` into top-level `mcp_servers`."""
+        if not isinstance(data, dict):
+            return data
+
+        data = dict(data)
+        raw_top_mcps = list(data.get("mcp_servers") or [])
+        existing_top_ids: set[str] = set()
+        for item in raw_top_mcps:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                existing_top_ids.add(item["id"].strip())
+            elif hasattr(item, "id") and isinstance(getattr(item, "id"), str) and getattr(item, "id").strip():
+                existing_top_ids.add(getattr(item, "id").strip())
+
+        def _normalize_entry(raw_id: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
+            url_val = cfg.get("url") or cfg.get("serverUrl")
+            raw_type = str(cfg.get("type") or cfg.get("transport") or "").lower().strip()
+            if raw_type in ("stdio", "sse", "http"):
+                transport = raw_type
+            elif raw_type == "local":
+                transport = "stdio"
+            elif raw_type == "remote" or url_val:
+                transport = "sse" if (url_val and "/sse" in str(url_val).lower()) else "http"
+            else:
+                transport = "stdio"
+
+            raw_cmd = cfg.get("command")
+            raw_args = cfg.get("args")
+            if isinstance(raw_cmd, list) and raw_cmd:
+                command: Optional[str] = str(raw_cmd[0])
+                args = [str(a) for a in raw_cmd[1:]]
+            else:
+                command = str(raw_cmd) if raw_cmd is not None else None
+                args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+            if transport == "stdio" and not command:
+                command = "npx"
+
+            raw_cwd = cfg.get("cwd")
+            cwd = str(raw_cwd).strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+
+            raw_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else cfg.get("environment")
+            env = (
+                {
+                    str(k).strip(): str(v if v is not None else "")
+                    for k, v in raw_env.items()
+                    if str(k).strip()
+                }
+                if isinstance(raw_env, dict)
+                else {}
+            )
+
+            raw_headers = cfg.get("headers")
+            headers = (
+                {
+                    str(k).strip(): str(v if v is not None else "")
+                    for k, v in raw_headers.items()
+                    if str(k).strip()
+                }
+                if isinstance(raw_headers, dict)
+                else {}
+            )
+
+            return {
+                "id": raw_id,
+                "description": str(cfg.get("description") or "").strip(),
+                "transport": transport,
+                "command": command if transport == "stdio" else None,
+                "args": args if transport == "stdio" else [],
+                "cwd": cwd if transport == "stdio" else None,
+                "url": str(url_val).strip() if (transport != "stdio" and url_val) else None,
+                "headers": headers if transport != "stdio" else {},
+                "env": env,
+            }
+
+        def _extract_inline_entries(item: Dict[str, Any]) -> List[Dict[str, Any]]:
+            if isinstance(item.get("mcpServers"), dict):
+                return [
+                    _normalize_entry(str(k).strip(), v)
+                    for k, v in item["mcpServers"].items()
+                    if str(k).strip() and isinstance(v, dict)
+                ]
+            if isinstance(item.get("mcp"), dict):
+                return [
+                    _normalize_entry(str(k).strip(), v)
+                    for k, v in item["mcp"].items()
+                    if str(k).strip() and isinstance(v, dict)
+                ]
+            if isinstance(item.get("id"), str) and item["id"].strip():
+                return [_normalize_entry(item["id"].strip(), item)]
+            return [
+                _normalize_entry(str(k).strip(), v)
+                for k, v in item.items()
+                if str(k).strip() and isinstance(v, dict)
+            ]
+
+        def _normalize_agent(agent: Any) -> Any:
+            if not isinstance(agent, dict):
+                return agent
+            raw_list = agent.get("mcp_servers")
+            if not isinstance(raw_list, list):
+                return agent
+            agent = dict(agent)
+            norm_ids: List[str] = []
+            seen_agent_ids: set[str] = set()
+            for el in raw_list:
+                if isinstance(el, str):
+                    sid = el.strip()
+                    if sid and sid not in seen_agent_ids:
+                        seen_agent_ids.add(sid)
+                        norm_ids.append(sid)
+                elif isinstance(el, dict):
+                    for spec_dict in _extract_inline_entries(el):
+                        sid = spec_dict["id"]
+                        if sid not in existing_top_ids:
+                            raw_top_mcps.append(spec_dict)
+                            existing_top_ids.add(sid)
+                        if sid not in seen_agent_ids:
+                            seen_agent_ids.add(sid)
+                            norm_ids.append(sid)
+            agent["mcp_servers"] = norm_ids
+            return agent
+
+        if "orchestrator" in data:
+            data["orchestrator"] = _normalize_agent(data["orchestrator"])
+        if isinstance(data.get("subagents"), list):
+            data["subagents"] = [_normalize_agent(sa) for sa in data["subagents"]]
+        data["mcp_servers"] = raw_top_mcps
+        return data
+
     @model_validator(mode="after")
     def normalize_topology_edges(self) -> "AgentArchitecture":
         """Canonicalize topology edges: separate agent-to-agent handoffs from skill bindings,

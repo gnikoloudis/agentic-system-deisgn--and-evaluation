@@ -9,6 +9,7 @@ import type {
   EvaluationReport,
   HarnessModelsConfig,
   HarnessType,
+  MCPCatalogResponse,
   PreflightCheckResponse,
   RunMode,
   RunRecord,
@@ -43,6 +44,12 @@ export const api = {
     }),
 
   listBlueprints: () => request<AgentArchitecture[]>("/blueprints"),
+  getMcpCatalog: (workspaceDir?: string) =>
+    request<MCPCatalogResponse>(
+      workspaceDir
+        ? `/blueprints/mcp-catalog?workspace_dir=${encodeURIComponent(workspaceDir)}`
+        : "/blueprints/mcp-catalog"
+    ),
   getBlueprint: (id: string) =>
     request<{ blueprint: AgentArchitecture; raw_yaml: string; file_path: string }>(`/blueprints/${id}`),
   saveBlueprint: (payload: {

@@ -98,6 +98,16 @@ export interface MCPServerSpec {
   env: Record<string, string>;
 }
 
+export interface MCPCatalogItem extends MCPServerSpec {
+  source?: "preset" | "host";
+}
+
+export interface MCPCatalogResponse {
+  mcp_servers: MCPCatalogItem[];
+  presets_count: number;
+  host_detected_count: number;
+}
+
 export interface TopologyEdge {
   id: string;
   source: string;

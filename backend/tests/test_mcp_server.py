@@ -86,6 +86,18 @@ def test_describe_and_build_system_financial():
     assert "yaml" in res
     assert "kind: AgentArchitecture" in res["yaml"]
 
+    from app.db.storage import yaml_to_blueprint
+
+    bp = yaml_to_blueprint(res["yaml"])
+    assert bp.hooks == []
+    assert bp.topology.enforcement_mode == "dual"
+    assert bp.topology.entry_node == bp.orchestrator.id
+    assert bp.orchestrator.id in bp.visual_layout.nodes
+    for sa in bp.subagents:
+        assert sa.id in bp.visual_layout.nodes
+    for srv in bp.mcp_servers:
+        assert srv.id in bp.visual_layout.nodes or f"mcp:{srv.id}" in bp.visual_layout.nodes
+
 
 def test_describe_and_build_system_tdd():
     """Test describe_and_build_system with TDD workflow."""

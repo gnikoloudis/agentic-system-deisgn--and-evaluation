@@ -52,6 +52,28 @@ def api_list_blueprints() -> List[AgentArchitecture]:
     return list_blueprints()
 
 
+@router.get("/mcp-catalog")
+def api_get_mcp_catalog(workspace_dir: Optional[str] = None) -> Dict[str, Any]:
+    """Return built-in MCP server presets and host-detected MCP servers (from workspace or ROOT_DIR)."""
+    from app.mcp.catalog import detect_host_mcp_servers, get_mcp_presets
+
+    target_path = Path(workspace_dir) if workspace_dir and Path(workspace_dir).exists() else ROOT_DIR
+    presets = get_mcp_presets()
+    host_detected = detect_host_mcp_servers(target_path)
+
+    merged: Dict[str, Dict[str, Any]] = {}
+    for srv in presets:
+        merged[srv.id] = {**srv.model_dump(), "source": "preset"}
+    for srv in host_detected:
+        merged[srv.id] = {**srv.model_dump(), "source": "host"}
+
+    return {
+        "mcp_servers": list(merged.values()),
+        "presets_count": len(presets),
+        "host_detected_count": len(host_detected),
+    }
+
+
 @router.get("/{architecture_id}", response_model=BlueprintWithYamlResponse)
 def api_get_blueprint(architecture_id: str) -> BlueprintWithYamlResponse:
     found = get_blueprint(architecture_id)

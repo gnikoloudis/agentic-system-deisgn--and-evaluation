@@ -1483,6 +1483,217 @@ def test_sandbox_worktree_cleanup_on_delete_and_stale_clear(client: TestClient, 
                 remove_isolated_sandbox(sb)
 
 
+def test_api_blueprints_mcp_catalog_not_shadowed(client: TestClient, tmp_path: Path):
+    """Verify GET /api/blueprints/mcp-catalog returns presets & host-detected MCPs and is not shadowed by /{architecture_id}."""
+    (tmp_path / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "host-custom-mcp": {
+                        "command": "python",
+                        "args": ["host_srv.py"],
+                        "cwd": "D:\\Projects\\HostApp",
+                    },
+                    "sqlite": {
+                        "command": "uvx",
+                        "args": ["mcp-server-sqlite", "--db-path", "local.db"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    resp = client.get("/api/blueprints/mcp-catalog", params={"workspace_dir": str(tmp_path)})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["presets_count"] >= 4
+    assert data["host_detected_count"] >= 2
+    by_id = {m["id"]: m for m in data["mcp_servers"]}
+    assert by_id["host-custom-mcp"]["source"] == "host"
+    assert by_id["host-custom-mcp"]["cwd"] == "D:\\Projects\\HostApp"
+    # Host overrides preset on matching ID
+    assert by_id["sqlite"]["source"] == "host"
+    assert by_id["code-graph"]["source"] == "preset"
+
+
+def test_inline_agent_mcp_dicts_normalized_and_hoisted():
+    """Verify inline MCP dicts on orchestrator/subagent mcp_servers hoist into top-level mcp_servers without clobbering."""
+    from app.schemas.blueprint import AgentArchitecture
+
+    raw_payload = {
+        "metadata": {
+            "id": "inline-mcp-norm-test",
+            "name": "Inline MCP Normalization Test",
+        },
+        "mcp_servers": [
+            {
+                "id": "existing-top-mcp",
+                "description": "Pre-existing top-level description",
+                "transport": "stdio",
+                "command": "python",
+                "args": ["existing.py"],
+            }
+        ],
+        "orchestrator": {
+            "id": "root_orchestrator",
+            "mcp_servers": [
+                "existing-top-mcp",
+                "existing-top-mcp",
+                {
+                    "id": "existing-top-mcp",
+                    "command": "npx",
+                    "args": ["should-not-clobber"],
+                },
+                {
+                    "id": "orch-inline-mcp",
+                    "command": "python",
+                    "args": ["orch_mcp.py"],
+                    "cwd": "D:\\Projects\\Orch",
+                },
+            ],
+        },
+        "subagents": [
+            {
+                "id": "worker_agent",
+                "name": "Worker Agent",
+                "role": "Executes specialized tasks",
+                "system_prompt": "Execute tasks using assigned MCP tools.",
+                "mcp_servers": [
+                    {
+                        "mcpServers": {
+                            "wrapped-mcp": {
+                                "command": "uv",
+                                "args": ["run", "srv.py"],
+                                "cwd": "D:\\Projects\\Wrapped",
+                            }
+                        }
+                    },
+                    {
+                        "remote-keyed-mcp": {
+                            "url": "https://mcp.internal/sse",
+                            "headers": {"Authorization": "Bearer tok"},
+                        }
+                    },
+                    "wrapped-mcp",
+                ],
+            }
+        ],
+    }
+
+    bp = AgentArchitecture.model_validate(raw_payload)
+    assert bp.orchestrator.mcp_servers == ["existing-top-mcp", "orch-inline-mcp"]
+    assert bp.subagents[0].mcp_servers == ["wrapped-mcp", "remote-keyed-mcp"]
+
+    top_by_id = {m.id: m for m in bp.mcp_servers}
+    assert set(top_by_id.keys()) == {
+        "existing-top-mcp",
+        "orch-inline-mcp",
+        "wrapped-mcp",
+        "remote-keyed-mcp",
+    }
+    # Existing top-level MCP must NOT be clobbered
+    assert top_by_id["existing-top-mcp"].command == "python"
+    assert top_by_id["existing-top-mcp"].args == ["existing.py"]
+    assert top_by_id["orch-inline-mcp"].cwd == "D:\\Projects\\Orch"
+    assert top_by_id["wrapped-mcp"].cwd == "D:\\Projects\\Wrapped"
+    assert top_by_id["remote-keyed-mcp"].transport == "sse"
+    assert top_by_id["remote-keyed-mcp"].headers == {"Authorization": "Bearer tok"}
+
+
+def test_same_id_subagent_and_mcp_server_roundtrip_and_compile(client: TestClient):
+    """Verify a subagent and MCP server sharing ID 'ted-executor' validate, persist YAML, and compile across all 3 harnesses."""
+    from app.db.storage import yaml_to_blueprint
+
+    bp_id = "test-same-id-subagent-mcp"
+    orig = client.get("/api/blueprints/solo-generalist").json()["blueprint"]
+    orig["metadata"]["id"] = bp_id
+    orig["metadata"]["name"] = "Same-ID Subagent + MCP Test"
+    orig["subagents"] = [
+        {
+            "id": "ted-executor",
+            "name": "TED Executor Agent",
+            "role": "Executes TED queries using ted-executor MCP",
+            "model": "coding",
+            "harness_models": {},
+            "system_prompt": "Use ted-executor MCP tools.",
+            "tools": ["read", "write", "edit", "bash"],
+            "mcp_servers": ["ted-executor"],
+            "permissions": {
+                "allow_shell": True,
+                "allow_write": True,
+                "allow_network": False,
+                "allowed_commands": [],
+                "blocked_commands": ["rm -rf /"],
+            },
+            "max_turns": 15,
+        }
+    ]
+    orig["mcp_servers"] = [
+        {
+            "id": "ted-executor",
+            "description": "TED Executor Python MCP",
+            "transport": "stdio",
+            "command": "python",
+            "args": ["D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\ted_executor_mcp_server.py"],
+            "cwd": "D:\\Python_Projects\\TED Business Intelligence",
+            "headers": {},
+            "env": {},
+        }
+    ]
+    orig["topology"]["edges"] = [
+        {
+            "id": "e_ted_exec",
+            "source": orig["orchestrator"]["id"],
+            "target": "ted-executor",
+            "condition": "Step 1: Delegate to ted-executor",
+            "order": 1,
+            "required": True,
+            "max_loops": 1,
+        }
+    ]
+    orig["visual_layout"] = {
+        "nodes": {
+            "subagent:ted-executor": {"x": 200, "y": 260},
+            "mcp:ted-executor": {"x": 510, "y": 340},
+        }
+    }
+
+    try:
+        save_resp = client.post("/api/blueprints", json={"blueprint": orig})
+        assert save_resp.status_code == 200
+        raw_yaml = save_resp.json()["raw_yaml"]
+
+        reloaded = yaml_to_blueprint(raw_yaml)
+        assert reloaded.subagents[0].id == "ted-executor"
+        assert reloaded.subagents[0].mcp_servers == ["ted-executor"]
+        assert reloaded.mcp_servers[0].id == "ted-executor"
+        assert reloaded.mcp_servers[0].cwd == "D:\\Python_Projects\\TED Business Intelligence"
+        assert "subagent:ted-executor" in reloaded.visual_layout.nodes
+        assert "mcp:ted-executor" in reloaded.visual_layout.nodes
+
+        for harness in ("claude_code", "antigravity", "opencode"):
+            compiled = compile_architecture(reloaded, harness=harness, run_id="same-id-compile")  # type: ignore[arg-type]
+            files_map = {f.relative_path: f.content for f in compiled.files}
+            if harness == "claude_code":
+                assert ".claude/agents/ted-executor.md" in files_map
+                assert "mcp__ted-executor__*" in files_map[".claude/agents/ted-executor.md"]
+                mcp_json = json.loads(files_map[".mcp.json"])["mcpServers"]
+                assert mcp_json["ted-executor"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+            elif harness == "antigravity":
+                assert f".agents/plugins/{bp_id}/agents/ted-executor.md" in files_map
+                mcp_json = json.loads(files_map[f".agents/plugins/{bp_id}/mcp_config.json"])["mcpServers"]
+                assert mcp_json["ted-executor"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+            elif harness == "opencode":
+                assert ".opencode/agent/ted-executor.md" in files_map
+                oc_json = json.loads(files_map["opencode.json"])
+                assert "ted-executor" in oc_json["agent"]
+                assert "ted-executor" in oc_json["mcp"]
+    finally:
+        client.delete(f"/api/blueprints/{bp_id}")
+
+
+
 
 
 

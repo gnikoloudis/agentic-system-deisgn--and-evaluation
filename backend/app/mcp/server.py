@@ -43,10 +43,12 @@ from app.schemas.blueprint import (
     BlueprintMetadata,
     HarnessType,
     MCPServerSpec,
+    NodePosition,
     OrchestratorSpec,
     SubagentSpec,
     TopologyEdge,
     TopologySpec,
+    VisualLayout,
 )
 from app.schemas.evaluation import RunMode
 from app.schemas.task import RubricDimension, TaskSpec, VerificationCheck
@@ -460,6 +462,17 @@ def describe_and_build_system(
     ]
     pattern_val = topology_pattern if topology_pattern in valid_topology_patterns else "generator-verifier-loop"
 
+    layout_nodes: Dict[str, NodePosition] = {
+        orchestrator.id: NodePosition(x=380.0, y=40.0),
+    }
+    agent_ids = {orchestrator.id}
+    for idx, sa in enumerate(subagents):
+        layout_nodes[sa.id] = NodePosition(x=100.0 + idx * 290.0, y=260.0)
+        agent_ids.add(sa.id)
+    for idx, srv in enumerate(resolved_mcps):
+        layout_key = f"mcp:{srv.id}" if srv.id in agent_ids else srv.id
+        layout_nodes[layout_key] = NodePosition(x=680.0, y=300.0 + idx * 140.0)
+
     blueprint = AgentArchitecture(
         api_version="harnessforge/v1",
         kind="AgentArchitecture",
@@ -474,13 +487,15 @@ def describe_and_build_system(
         subagents=subagents,
         skills=[],
         commands=[],
-        guardrail_hooks=[],
+        hooks=[],
         mcp_servers=resolved_mcps,
         topology=TopologySpec(
             pattern=pattern_val,
+            enforcement_mode="dual",
+            entry_node=orchestrator.id,
             edges=edges,
-            runtime_enforcement="dual",
         ),
+        visual_layout=VisualLayout(nodes=layout_nodes),
     )
 
     blueprint.normalize_topology_edges()
