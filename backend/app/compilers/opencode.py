@@ -323,26 +323,48 @@ class OpenCodeAdapter(HarnessAdapter):
         }
         if provider_config_map:
             opencode_json["provider"] = provider_config_map
-        from app.compilers.base import resolve_mcp_args
+        from app.compilers.base import (
+            build_opencode_local_command,
+            resolve_mcp_args,
+            resolve_mcp_cwd,
+        )
+
+        opencode_notes: List[str] = [
+            "Compiled orchestrator & topology contract into AGENTS.md and opencode.json",
+            f"Generated {len(blueprint.subagents)} subagent(s) in .opencode/agent/",
+            "Generated .opencode/plugin/harness_eval_telemetry.ts for real-time hook enforcement",
+        ]
 
         if blueprint.mcp_servers:
             mcp_map: Dict[str, Any] = {}
             for srv in blueprint.mcp_servers:
                 if srv.transport in ("sse", "http") and srv.url:
-                    mcp_map[srv.id] = {
+                    oc_remote_entry: Dict[str, Any] = {
                         "type": "remote",
                         "url": srv.url,
                         "enabled": True,
                     }
+                    if srv.headers:
+                        oc_remote_entry["headers"] = srv.headers
+                    mcp_map[srv.id] = oc_remote_entry
                 else:
                     resolved_args = resolve_mcp_args(srv.args, workspace_dir)
+                    resolved_cwd = resolve_mcp_cwd(srv.cwd, workspace_dir)
                     oc_mcp_entry: Dict[str, Any] = {
                         "type": "local",
-                        "command": [srv.command or "npx", *resolved_args],
+                        "command": build_opencode_local_command(
+                            srv.command or "npx",
+                            resolved_args,
+                            resolved_cwd,
+                        ),
                         "enabled": True,
                     }
                     if srv.env:
                         oc_mcp_entry["environment"] = srv.env
+                    if resolved_cwd:
+                        opencode_notes.append(
+                            f"OpenCode local MCP `{srv.id}` uses shell-wrapped command emulation for cwd={resolved_cwd}"
+                        )
                     mcp_map[srv.id] = oc_mcp_entry
             opencode_json["mcp"] = mcp_map
         else:
@@ -491,9 +513,5 @@ export const HarnessForgeEvalPlugin = async () => {
             files=files,
             cli_preview_command=f'{settings.opencode_binary} run "<TASK_PROMPT>" -m {orch_model} --format json',
             interactive_launch_command=f"{settings.opencode_binary}",
-            notes=[
-                "Compiled orchestrator & topology contract into AGENTS.md and opencode.json",
-                f"Generated {len(blueprint.subagents)} subagent(s) in .opencode/agent/",
-                "Generated .opencode/plugin/harness_eval_telemetry.ts for real-time hook enforcement",
-            ],
+            notes=opencode_notes,
         )

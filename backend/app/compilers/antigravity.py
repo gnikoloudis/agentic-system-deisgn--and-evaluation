@@ -46,11 +46,11 @@ class AntigravityAdapter(HarnessAdapter):
         files: List[CompiledFile] = []
 
         from app.compilers.base import (
+            build_standard_mcp_servers_map,
             is_tba_architecture,
             load_skill_bundle_files,
             render_agent_runtime_constraints_markdown,
             resolve_effective_skill_slug,
-            resolve_mcp_args,
         )
 
         blueprint.normalize_topology_edges()
@@ -329,21 +329,11 @@ class AntigravityAdapter(HarnessAdapter):
 
         # 7. MCP Servers -> .agents/plugins/<arch_id>/mcp_config.json (official Antigravity location)
         if blueprint.mcp_servers:
-            mcp_servers_map: Dict[str, Any] = {}
-            for srv in blueprint.mcp_servers:
-                if srv.transport in ("sse", "http") and srv.url:
-                    entry: Dict[str, Any] = {"url": srv.url}
-                    if srv.env:
-                        entry["env"] = srv.env
-                    mcp_servers_map[srv.id] = entry
-                else:
-                    entry = {
-                        "command": srv.command or "npx",
-                        "args": resolve_mcp_args(srv.args, workspace_dir),
-                    }
-                    if srv.env:
-                        entry["env"] = srv.env
-                    mcp_servers_map[srv.id] = entry
+            mcp_servers_map = build_standard_mcp_servers_map(
+                blueprint.mcp_servers,
+                workspace_dir=workspace_dir,
+                include_remote_type=False,
+            )
             mcp_payload = {"mcpServers": mcp_servers_map}
             files.append(
                 CompiledFile(

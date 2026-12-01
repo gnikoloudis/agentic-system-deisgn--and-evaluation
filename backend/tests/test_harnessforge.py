@@ -1010,6 +1010,358 @@ def test_app_config_harness_lock_and_per_provider_token_pricing(client: TestClie
         client.put("/api/config", json=orig_cfg)
 
 
+def test_mcp_cwd_windows_roundtrip_compile_and_export(client: TestClient, tmp_path: Path):
+    """Verify Windows-path stdio MCP servers (ted-cpv, ted-executor) with cwd round-trip API, YAML, compile-preview, and export."""
+    bp_id = "test-ted-mcp-cwd-roundtrip"
+    created_run_ids: list[str] = []
+
+    orig = client.get("/api/blueprints/solo-generalist").json()["blueprint"]
+    orig["metadata"]["id"] = bp_id
+    orig["metadata"]["name"] = "TED MCP CWD Roundtrip Test"
+    orig["mcp_servers"] = [
+        {
+            "id": "ted-cpv",
+            "description": "TED CPV Python MCP",
+            "transport": "stdio",
+            "command": "python",
+            "args": [
+                "D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\cpv_mcp_server.py"
+            ],
+            "cwd": "D:\\Python_Projects\\TED Business Intelligence",
+            "env": {"PYTHONUNBUFFERED": "1"},
+        },
+        {
+            "id": "ted-executor",
+            "description": "TED Executor Python MCP",
+            "transport": "stdio",
+            "command": "python",
+            "args": [
+                "D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\ted_executor_mcp_server.py"
+            ],
+            "cwd": "D:\\Python_Projects\\TED Business Intelligence",
+            "env": {},
+        },
+    ]
+    orig["orchestrator"]["mcp_servers"] = ["ted-cpv", "ted-executor"]
+
+    try:
+        # 1. Save via POST /api/blueprints & retrieve via GET /api/blueprints/{id}
+        save_resp = client.post("/api/blueprints", json={"blueprint": orig})
+        assert save_resp.status_code == 200
+        saved_data = save_resp.json()
+        assert "D:\\\\Python_Projects\\\\TED Business Intelligence" in saved_data["raw_yaml"] or (
+            "D:\\Python_Projects\\TED Business Intelligence" in saved_data["raw_yaml"]
+        )
+
+        get_resp = client.get(f"/api/blueprints/{bp_id}")
+        assert get_resp.status_code == 200
+        fetched_bp = get_resp.json()["blueprint"]
+        assert len(fetched_bp["mcp_servers"]) == 2
+        assert fetched_bp["mcp_servers"][0]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+        assert fetched_bp["mcp_servers"][0]["args"] == [
+            "D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\cpv_mcp_server.py"
+        ]
+        assert fetched_bp["mcp_servers"][1]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+
+        # 2. Verify YAML round-trip preserves literal Windows backslashes and cwd
+        from app.db.storage import yaml_to_blueprint
+
+        reloaded = yaml_to_blueprint(get_resp.json()["raw_yaml"])
+        assert reloaded.mcp_servers[0].cwd == "D:\\Python_Projects\\TED Business Intelligence"
+        assert reloaded.mcp_servers[0].args == [
+            "D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\cpv_mcp_server.py"
+        ]
+
+        # 3. Compile preview across all 3 harnesses
+        for harness in ("claude_code", "antigravity", "opencode"):
+            prev_resp = client.post(
+                "/api/blueprints/compile-preview",
+                json={"blueprint": fetched_bp, "harness": harness},
+            )
+            assert prev_resp.status_code == 200
+            prev_json = prev_resp.json()
+            files_map = {f["relative_path"]: f["content"] for f in prev_json["files"]}
+
+            if harness == "claude_code":
+                mcp_json = json.loads(files_map[".mcp.json"])["mcpServers"]
+                assert mcp_json["ted-cpv"]["command"] == "python"
+                assert mcp_json["ted-cpv"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+                assert mcp_json["ted-cpv"]["args"] == [
+                    "D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\cpv_mcp_server.py"
+                ]
+                assert mcp_json["ted-executor"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+            elif harness == "antigravity":
+                agy_cfg_path = f".agents/plugins/{bp_id}/mcp_config.json"
+                mcp_json = json.loads(files_map[agy_cfg_path])["mcpServers"]
+                assert mcp_json["ted-cpv"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+                assert mcp_json["ted-executor"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+            elif harness == "opencode":
+                oc_json = json.loads(files_map["opencode.json"])
+                oc_cpv = oc_json["mcp"]["ted-cpv"]
+                assert "cwd" not in oc_cpv
+                assert oc_cpv["type"] == "local"
+                assert oc_cpv["environment"] == {"PYTHONUNBUFFERED": "1"}
+                assert oc_cpv["command"][:5] == [
+                    "powershell",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                ]
+                assert "Set-Location -LiteralPath 'D:\\Python_Projects\\TED Business Intelligence'" in oc_cpv["command"][5]
+                assert (
+                    "& 'python' 'D:\\Python_Projects\\TED Business Intelligence\\app\\mcp\\cpv_mcp_server.py'"
+                    in oc_cpv["command"][5]
+                )
+                assert any("ted-cpv" in note and "cwd=" in note for note in prev_json["notes"])
+                assert "(cwd: `D:\\Python_Projects\\TED Business Intelligence`)" in files_map["AGENTS.md"]
+
+        # 4. Export across all 3 harnesses to workspace directories
+        for harness in ("claude_code", "antigravity", "opencode"):
+            target_dir = tmp_path / harness
+            target_dir.mkdir(parents=True, exist_ok=True)
+            exp_resp = client.post(
+                f"/api/blueprints/{bp_id}/export",
+                json={"harness": harness, "target_directory": str(target_dir)},
+            )
+            assert exp_resp.status_code == 200
+            exp_data = exp_resp.json()
+            if exp_data.get("run_id"):
+                created_run_ids.append(exp_data["run_id"])
+
+            if harness == "claude_code":
+                exported = json.loads((target_dir / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+                assert exported["ted-cpv"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+            elif harness == "antigravity":
+                exported = json.loads(
+                    (target_dir / ".agents" / "plugins" / bp_id / "mcp_config.json").read_text(encoding="utf-8")
+                )["mcpServers"]
+                assert exported["ted-cpv"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+            elif harness == "opencode":
+                oc_exported = json.loads((target_dir / "opencode.json").read_text(encoding="utf-8"))["mcp"]
+                assert "cwd" not in oc_exported["ted-cpv"]
+                assert "Set-Location -LiteralPath 'D:\\Python_Projects\\TED Business Intelligence'" in oc_exported["ted-cpv"]["command"][5]
+    finally:
+        for rid in created_run_ids:
+            client.delete(f"/api/runs/{rid}")
+        client.delete(f"/api/blueprints/{bp_id}")
+
+
+def test_opencode_cwd_shell_emulation_windows_posix_and_notes():
+    """Verify build_opencode_local_command handles Windows (including single quotes) and POSIX paths, and AGENTS.md omits cwd when unset."""
+    from app.compilers.base import build_opencode_local_command
+    from app.schemas.blueprint import MCPServerSpec
+
+    # 1. No cwd -> unchanged command array
+    assert build_opencode_local_command("python", ["-m", "srv"], None) == ["python", "-m", "srv"]
+
+    # 2. Windows path with spaces and single quote -> PowerShell single-quote escaping
+    win_cmd = build_opencode_local_command(
+        "python",
+        ["D:\\Bob's Repo\\srv.py", "--flag"],
+        "D:\\Bob's Repo",
+    )
+    assert win_cmd[:5] == ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+    assert "Set-Location -LiteralPath 'D:\\Bob''s Repo'" in win_cmd[5]
+    assert "& 'python' 'D:\\Bob''s Repo\\srv.py' '--flag'" in win_cmd[5]
+
+    # 3. POSIX path -> sh -c wrapper with positional args
+    posix_cmd = build_opencode_local_command("python3", ["-m", "my_mcp"], "/opt/my app")
+    assert posix_cmd == [
+        "sh",
+        "-c",
+        'cd -- "$1" && shift && exec "$@"',
+        "--",
+        "/opt/my app",
+        "python3",
+        "-m",
+        "my_mcp",
+    ]
+
+    # 4. Compile OpenCode with POSIX cwd and verify AGENTS.md + no "cwd" key + notes
+    bp_tuple = get_blueprint("solo-generalist")
+    assert bp_tuple is not None
+    bp_with_cwd = bp_tuple[0].model_copy(deep=True)
+    bp_with_cwd.mcp_servers = [
+        MCPServerSpec(
+            id="posix-srv",
+            description="POSIX service",
+            transport="stdio",
+            command="python3",
+            args=["-m", "my_mcp"],
+            cwd="/opt/my app",
+        )
+    ]
+    res_with_cwd = compile_architecture(bp_with_cwd, harness="opencode", run_id="oc-posix-cwd")
+    files_with_cwd = {f.relative_path: f.content for f in res_with_cwd.files}
+    oc_json = json.loads(files_with_cwd["opencode.json"])
+    assert "cwd" not in oc_json["mcp"]["posix-srv"]
+    assert oc_json["mcp"]["posix-srv"]["command"] == posix_cmd
+    assert "(cwd: `/opt/my app`)" in files_with_cwd["AGENTS.md"]
+    assert any("posix-srv" in n and "cwd=/opt/my app" in n for n in res_with_cwd.notes)
+
+    # 5. Unset cwd preserves AGENTS.md without "(cwd:" and leaves opencode notes clean
+    bp_no_cwd = bp_tuple[0].model_copy(deep=True)
+    bp_no_cwd.mcp_servers = [
+        MCPServerSpec(
+            id="plain-srv",
+            description="Plain service",
+            transport="stdio",
+            command="python3",
+            args=["-m", "my_mcp"],
+        )
+    ]
+    res_no_cwd = compile_architecture(bp_no_cwd, harness="opencode", run_id="oc-no-cwd")
+    agents_no_cwd = next(f.content for f in res_no_cwd.files if f.relative_path == "AGENTS.md")
+    assert "(cwd:" not in agents_no_cwd
+    assert not any("shell-wrapped command emulation" in n for n in res_no_cwd.notes)
+
+
+def test_mcp_cwd_workspace_placeholder_and_remote_headers(tmp_path: Path):
+    """Verify cwd='${WORKSPACE}' preserves placeholder in preview and resolves on export, and remote headers round-trip."""
+    from app.db.storage import blueprint_to_yaml, yaml_to_blueprint
+    from app.schemas.blueprint import MCPServerSpec
+
+    bp_tuple = get_blueprint("solo-generalist")
+    assert bp_tuple is not None
+    bp = bp_tuple[0].model_copy(deep=True)
+    bp.mcp_servers = [
+        MCPServerSpec(
+            id="ws-mcp",
+            description="Workspace-scoped MCP",
+            transport="stdio",
+            command="python",
+            args=["server.py"],
+            cwd="${WORKSPACE}",
+        ),
+        MCPServerSpec(
+            id="remote-api",
+            description="Authenticated remote MCP",
+            transport="sse",
+            url="https://mcp.example.com/sse",
+            headers={"Authorization": "Bearer ${MCP_TOKEN}", "X-Tenant": "acme"},
+            env={"MCP_TOKEN": "secret"},
+        ),
+    ]
+
+    # YAML round-trip preserves cwd placeholder and headers
+    reloaded = yaml_to_blueprint(blueprint_to_yaml(bp))
+    assert reloaded.mcp_servers[0].cwd == "${WORKSPACE}"
+    assert reloaded.mcp_servers[1].headers == {"Authorization": "Bearer ${MCP_TOKEN}", "X-Tenant": "acme"}
+
+    target_dir = tmp_path / "Workspace Target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    expected_posix = str(target_dir.resolve()).replace("\\", "/")
+
+    # Preview without workspace_dir keeps ${WORKSPACE}
+    cc_prev = compile_architecture(reloaded, harness="claude_code", run_id="prev-ph")
+    cc_prev_mcp = json.loads(next(f.content for f in cc_prev.files if f.relative_path == ".mcp.json"))["mcpServers"]
+    assert cc_prev_mcp["ws-mcp"]["cwd"] == "${WORKSPACE}"
+    assert cc_prev_mcp["remote-api"] == {
+        "type": "sse",
+        "url": "https://mcp.example.com/sse",
+        "headers": {"Authorization": "Bearer ${MCP_TOKEN}", "X-Tenant": "acme"},
+        "env": {"MCP_TOKEN": "secret"},
+    }
+
+    # Export with workspace_dir resolves ${WORKSPACE} across Claude Code, Antigravity, and OpenCode
+    cc_exp = compile_architecture(reloaded, harness="claude_code", run_id="exp-ph", workspace_dir=str(target_dir))
+    cc_exp_mcp = json.loads(next(f.content for f in cc_exp.files if f.relative_path == ".mcp.json"))["mcpServers"]
+    assert cc_exp_mcp["ws-mcp"]["cwd"] == expected_posix
+
+    agy_exp = compile_architecture(reloaded, harness="antigravity", run_id="exp-ph", workspace_dir=str(target_dir))
+    agy_path = f".agents/plugins/{reloaded.metadata.id}/mcp_config.json"
+    agy_exp_mcp = json.loads(next(f.content for f in agy_exp.files if f.relative_path == agy_path))["mcpServers"]
+    assert agy_exp_mcp["ws-mcp"]["cwd"] == expected_posix
+    assert agy_exp_mcp["remote-api"] == {
+        "url": "https://mcp.example.com/sse",
+        "headers": {"Authorization": "Bearer ${MCP_TOKEN}", "X-Tenant": "acme"},
+        "env": {"MCP_TOKEN": "secret"},
+    }
+
+    oc_exp = compile_architecture(reloaded, harness="opencode", run_id="exp-ph", workspace_dir=str(target_dir))
+    oc_exp_mcp = json.loads(next(f.content for f in oc_exp.files if f.relative_path == "opencode.json"))["mcp"]
+    assert "cwd" not in oc_exp_mcp["ws-mcp"]
+    assert expected_posix in " ".join(oc_exp_mcp["ws-mcp"]["command"])
+    assert oc_exp_mcp["remote-api"] == {
+        "type": "remote",
+        "url": "https://mcp.example.com/sse",
+        "enabled": True,
+        "headers": {"Authorization": "Bearer ${MCP_TOKEN}", "X-Tenant": "acme"},
+    }
+
+
+def test_mcp_catalog_detection_and_override_preserve_cwd_headers_and_opencode(tmp_path: Path):
+    """Verify detect_host_mcp_servers, resolve_mcp_spec, and list_mcp_catalog preserve cwd, headers, transport, and opencode entries."""
+    from app.mcp.catalog import detect_host_mcp_servers, resolve_mcp_spec
+    from app.mcp.server import list_mcp_catalog
+
+    (tmp_path / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "win-stdio": {
+                        "type": "stdio",
+                        "command": "python",
+                        "args": ["app/server.py"],
+                        "cwd": "D:\\Python_Projects\\TED Business Intelligence",
+                        "env": {"FOO": "bar"},
+                    },
+                    "sse-remote": {
+                        "type": "sse",
+                        "url": "https://mcp.internal/sse",
+                        "headers": {"X-Api-Key": "abc"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "opencode.json").write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "oc-local": {
+                        "type": "local",
+                        "command": ["uv", "run", "mcp-srv"],
+                        "environment": {"OC_ENV": "1"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    detected = {s.id: s for s in detect_host_mcp_servers(tmp_path)}
+    assert detected["win-stdio"].cwd == "D:\\Python_Projects\\TED Business Intelligence"
+    assert detected["win-stdio"].transport == "stdio"
+    assert detected["sse-remote"].transport == "sse"
+    assert detected["sse-remote"].headers == {"X-Api-Key": "abc"}
+    assert detected["oc-local"].transport == "stdio"
+    assert detected["oc-local"].command == "uv"
+    assert detected["oc-local"].args == ["run", "mcp-srv"]
+    assert detected["oc-local"].env == {"OC_ENV": "1"}
+
+    override_spec = resolve_mcp_spec(
+        "custom-override",
+        custom_override={
+            "transport": "http",
+            "url": "https://api.example.com/mcp",
+            "headers": {"Authorization": "Bearer tok"},
+            "cwd": "  /srv/work  ",
+        },
+    )
+    assert override_spec.cwd == "/srv/work"
+    assert override_spec.headers == {"Authorization": "Bearer tok"}
+    assert override_spec.transport == "http"
+
+    catalog_data = json.loads(list_mcp_catalog(str(tmp_path)))
+    catalog_by_id = {entry["id"]: entry for entry in catalog_data["mcp_servers"]}
+    assert catalog_by_id["win-stdio"]["cwd"] == "D:\\Python_Projects\\TED Business Intelligence"
+    assert catalog_by_id["sse-remote"]["url"] == "https://mcp.internal/sse"
+
+
+
 
 
 

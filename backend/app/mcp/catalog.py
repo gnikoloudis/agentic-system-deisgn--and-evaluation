@@ -107,23 +107,51 @@ def detect_host_mcp_servers(workspace_dir: Optional[Path] = None) -> List[MCPSer
         try:
             raw = cfg_path.read_text(encoding="utf-8")
             data = json.loads(raw)
-            # Standard mcpServers structure
-            mcp_servers = data.get("mcpServers") or data.get("mcp_servers") or {}
+            # Standard mcpServers structure or OpenCode "mcp" structure
+            mcp_servers = data.get("mcpServers") or data.get("mcp_servers") or data.get("mcp") or {}
+            if not isinstance(mcp_servers, dict):
+                continue
             for name, spec in mcp_servers.items():
-                if name in detected:
+                if name in detected or not isinstance(spec, dict):
                     continue
-                cmd = spec.get("command")
-                args = spec.get("args", [])
-                env = spec.get("env", {})
-                url = spec.get("url")
-                transport = "http" if url else "stdio"
+                url = spec.get("url") or spec.get("serverUrl")
+                raw_type = str(spec.get("type") or spec.get("transport") or "").lower().strip()
+                if raw_type in ("sse", "http", "stdio"):
+                    transport = raw_type
+                elif raw_type == "local":
+                    transport = "stdio"
+                elif raw_type == "remote" or url:
+                    transport = "http"
+                else:
+                    transport = "stdio"
+
+                raw_cmd = spec.get("command")
+                raw_args = spec.get("args", [])
+                if isinstance(raw_cmd, list):
+                    cmd = str(raw_cmd[0]) if raw_cmd else None
+                    args = [str(a) for a in raw_cmd[1:]]
+                else:
+                    cmd = str(raw_cmd) if raw_cmd is not None else None
+                    args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+
+                raw_cwd = spec.get("cwd")
+                cwd = str(raw_cwd).strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+
+                raw_env = spec.get("env") if isinstance(spec.get("env"), dict) else spec.get("environment")
+                env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+
+                raw_headers = spec.get("headers")
+                headers = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
+
                 detected[name] = MCPServerSpec(
                     id=name,
                     description=spec.get("description", f"Host-detected MCP server: {name}"),
-                    transport=transport,
+                    transport=transport,  # type: ignore[arg-type]
                     command=cmd,
                     args=args,
+                    cwd=cwd,
                     url=url,
+                    headers=headers,
                     env=env,
                 )
         except Exception:
@@ -148,13 +176,19 @@ def resolve_mcp_spec(
 ) -> MCPServerSpec:
     """Resolve an MCP spec by ID using presets, detected servers, or a custom override."""
     if custom_override:
+        raw_cwd = custom_override.get("cwd")
+        cwd_val = str(raw_cwd).strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+        raw_headers = custom_override.get("headers") or {}
+        headers_val = {str(k): str(v) for k, v in raw_headers.items()} if isinstance(raw_headers, dict) else {}
         return MCPServerSpec(
             id=mcp_id,
             description=custom_override.get("description", f"Custom MCP: {mcp_id}"),
             transport=custom_override.get("transport", "stdio"),
             command=custom_override.get("command"),
             args=custom_override.get("args", []),
+            cwd=cwd_val,
             url=custom_override.get("url"),
+            headers=headers_val,
             env=custom_override.get("env", {}),
         )
 

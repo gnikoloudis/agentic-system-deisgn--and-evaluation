@@ -145,7 +145,9 @@ class MCPServerSpec(BaseModel):
     transport: Literal["stdio", "sse", "http"] = Field(default="stdio")
     command: Optional[str] = Field(default=None, description="Executable for stdio MCP server")
     args: List[str] = Field(default_factory=list)
+    cwd: Optional[str] = Field(default=None, description="Optional working directory for stdio MCP server")
     url: Optional[str] = Field(default=None, description="Endpoint URL for sse/http MCP server")
+    headers: Dict[str, str] = Field(default_factory=dict, description="Optional HTTP headers for sse/http MCP server")
     env: Dict[str, str] = Field(default_factory=dict)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -17,6 +18,7 @@ from app.schemas.blueprint import (
     CompilationResult,
     CompiledFile,
     HarnessType,
+    MCPServerSpec,
     OrchestratorSpec,
     SkillSpec,
     SubagentSpec,
@@ -394,24 +396,100 @@ def load_skill_bundle_files(sk: SkillSpec, target_skill_root: str) -> tuple[List
     return compiled, sk.instructions
 
 
+def resolve_mcp_placeholder(value: str, workspace_dir: Optional[str] = None) -> str:
+    """Resolve dynamic workspace path placeholders (${WORKSPACE}, ${workspaceFolder}, ${PROJECT_DIR}, $WORKSPACE).
+
+    Always normalizes resolved workspace paths to forward slashes (e.g. D:/MyProject) for cross-platform JSON & Node/npx safety.
+    When `workspace_dir` is None (e.g. Studio live preview), placeholders and literal paths are preserved verbatim.
+    """
+    if not workspace_dir:
+        return value
+    resolved_posix = str(Path(workspace_dir).resolve()).replace("\\", "/")
+    placeholders = ("${WORKSPACE}", "${workspaceFolder}", "${PROJECT_DIR}", "$WORKSPACE")
+    out = value
+    for ph in placeholders:
+        if ph in out:
+            out = out.replace(ph, resolved_posix)
+    return out
+
+
 def resolve_mcp_args(args: List[str], workspace_dir: Optional[str] = None) -> List[str]:
     """Resolve dynamic workspace path placeholders (${WORKSPACE}, ${workspaceFolder}, ${PROJECT_DIR}) in MCP args.
 
     Always normalizes resolved paths to forward slashes (e.g. D:/MyProject) for cross-platform JSON & Node/npx safety.
     When `workspace_dir` is None (e.g. Studio live preview), placeholders are preserved verbatim.
     """
-    if not workspace_dir:
-        return list(args)
-    resolved_posix = str(Path(workspace_dir).resolve()).replace("\\", "/")
-    placeholders = ("${WORKSPACE}", "${workspaceFolder}", "${PROJECT_DIR}", "$WORKSPACE")
-    out: List[str] = []
-    for raw_arg in args:
-        val = raw_arg
-        for ph in placeholders:
-            if ph in val:
-                val = val.replace(ph, resolved_posix)
-        out.append(val)
-    return out
+    return [resolve_mcp_placeholder(raw_arg, workspace_dir) for raw_arg in args]
+
+
+def resolve_mcp_cwd(cwd: Optional[str], workspace_dir: Optional[str] = None) -> Optional[str]:
+    """Resolve optional MCP working directory, preserving literal paths verbatim and returning None when blank."""
+    if cwd is None:
+        return None
+    stripped = cwd.strip()
+    if not stripped:
+        return None
+    return resolve_mcp_placeholder(stripped, workspace_dir)
+
+
+def build_standard_mcp_servers_map(
+    servers: List[MCPServerSpec],
+    workspace_dir: Optional[str] = None,
+    include_remote_type: bool = True,
+) -> Dict[str, Any]:
+    """Build standard mcpServers map for Claude Code (.mcp.json) and Antigravity (mcp_config.json)."""
+    mcp_servers_map: Dict[str, Any] = {}
+    for srv in servers:
+        if srv.transport in ("sse", "http") and srv.url:
+            entry: Dict[str, Any] = {}
+            if include_remote_type:
+                entry["type"] = srv.transport
+            entry["url"] = srv.url
+            if srv.headers:
+                entry["headers"] = srv.headers
+            if srv.env:
+                entry["env"] = srv.env
+            mcp_servers_map[srv.id] = entry
+        else:
+            entry = {
+                "command": srv.command or "npx",
+                "args": resolve_mcp_args(srv.args, workspace_dir),
+            }
+            resolved_cwd = resolve_mcp_cwd(srv.cwd, workspace_dir)
+            if resolved_cwd:
+                entry["cwd"] = resolved_cwd
+            if srv.env:
+                entry["env"] = srv.env
+            mcp_servers_map[srv.id] = entry
+    return mcp_servers_map
+
+
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def build_opencode_local_command(
+    command: str,
+    args: List[str],
+    cwd: Optional[str] = None,
+) -> List[str]:
+    """Build OpenCode local MCP command array, wrapping with shell cwd emulation when cwd is set."""
+    if not cwd:
+        return [command, *args]
+    is_windows = (
+        (len(cwd) >= 2 and cwd[1] == ":")
+        or cwd.startswith("\\\\")
+        or ("\\" in cwd)
+        or (os.name == "nt" and not cwd.startswith("/"))
+    )
+    if is_windows:
+        cmd_parts = " ".join(_ps_single_quote(p) for p in [command, *args])
+        ps_script = (
+            f"$ErrorActionPreference = 'Stop'; "
+            f"Set-Location -LiteralPath {_ps_single_quote(cwd)}; & {cmd_parts}"
+        )
+        return ["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_script]
+    return ["sh", "-c", 'cd -- "$1" && shift && exec "$@"', "--", cwd, command, *args]
 
 
 def is_tba_architecture(bp: AgentArchitecture) -> bool:
@@ -614,15 +692,18 @@ class HarnessAdapter(ABC):
                 for sa in bp.subagents:
                     if srv.id in sa.mcp_servers:
                         assigned_agents.append(f"`{sa.id}`")
+                is_remote = srv.transport in ("sse", "http") and bool(srv.url)
                 endpoint = (
                     f"`{srv.url}`"
-                    if srv.transport in ("sse", "http") and srv.url
+                    if is_remote
                     else f"`{' '.join([srv.command or 'npx', *srv.args])}`"
                 )
+                cwd_val = (srv.cwd or "").strip()
+                cwd_part = f" (cwd: `{cwd_val}`)" if (not is_remote and cwd_val) else ""
                 desc_part = f" — {srv.description}" if srv.description else ""
                 assigned_str = ", ".join(assigned_agents) if assigned_agents else "*Unassigned (workspace-wide)*"
                 lines.append(
-                    f"- **`{srv.id}`** (`{srv.transport}`: {endpoint}){desc_part} | **Assigned to**: {assigned_str}"
+                    f"- **`{srv.id}`** (`{srv.transport}`: {endpoint}){cwd_part}{desc_part} | **Assigned to**: {assigned_str}"
                 )
             lines.append("")
 

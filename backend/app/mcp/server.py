@@ -87,6 +87,8 @@ def list_mcp_catalog(workspace_dir: str = "") -> str:
             "transport": s.transport,
             "command": s.command,
             "args": s.args,
+            **({"cwd": s.cwd} if s.cwd else {}),
+            **({"url": s.url} if s.url else {}),
             "env": {k: "***" if "token" in k.lower() or "key" in k.lower() else v for k, v in s.env.items()},
         }
         for s in servers

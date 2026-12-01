@@ -236,24 +236,14 @@ class ClaudeCodeAdapter(HarnessAdapter):
         )
 
         # 5. MCP Servers -> .mcp.json (supports stdio, sse, and http transports)
-        from app.compilers.base import resolve_mcp_args
+        from app.compilers.base import build_standard_mcp_servers_map
 
         if blueprint.mcp_servers:
-            mcp_servers_map: Dict[str, Any] = {}
-            for srv in blueprint.mcp_servers:
-                if srv.transport in ("sse", "http") and srv.url:
-                    entry: Dict[str, Any] = {"type": srv.transport, "url": srv.url}
-                    if srv.env:
-                        entry["env"] = srv.env
-                    mcp_servers_map[srv.id] = entry
-                else:
-                    entry = {
-                        "command": srv.command or "npx",
-                        "args": resolve_mcp_args(srv.args, workspace_dir),
-                    }
-                    if srv.env:
-                        entry["env"] = srv.env
-                    mcp_servers_map[srv.id] = entry
+            mcp_servers_map = build_standard_mcp_servers_map(
+                blueprint.mcp_servers,
+                workspace_dir=workspace_dir,
+                include_remote_type=True,
+            )
             mcp_payload = {"mcpServers": mcp_servers_map}
             files.append(
                 CompiledFile(

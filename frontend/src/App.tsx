@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -39,6 +39,7 @@ import type {
   CompilationResult,
   HarnessModelsConfig,
   HarnessType,
+  MCPServerSpec,
   PreflightCheckResponse,
   RunMode,
   RunRecord,
@@ -54,6 +55,270 @@ const HARNESS_LABELS: Record<HarnessType, { name: string; badge: string }> = {
   antigravity: { name: "Antigravity (AGY)", badge: ".agent/rules + .agent/agents" },
   opencode: { name: "OpenCode", badge: "AGENTS.md + opencode.json" },
 };
+
+type ParsedMcpServerSpec = MCPServerSpec & { _hasExplicitDescription: boolean };
+
+const MCP_PATH_PLACEHOLDER_RE = /^(\/path\/to\/[a-z0-9._-]+|<path-to-[a-z0-9._-]+>|<workspace>|<project-dir>)$/i;
+
+function stripJsonCommentsAndTrailingCommas(raw: string): string {
+  // Pass 1: strip // line comments and /* ... */ block comments only outside string literals
+  let withoutComments = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = i + 1 < raw.length ? raw[i + 1] : "";
+    if (inString) {
+      withoutComments += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      withoutComments += ch;
+    } else if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") {
+        i++;
+      }
+      if (i < raw.length && raw[i] === "\n") {
+        withoutComments += "\n";
+      }
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        i++;
+      }
+      i += 1;
+    } else {
+      withoutComments += ch;
+    }
+  }
+
+  // Pass 2: strip trailing commas before } or ] only outside string literals
+  let cleaned = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < withoutComments.length; i++) {
+    const ch = withoutComments[i];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+    } else if (ch === ",") {
+      let j = i + 1;
+      while (j < withoutComments.length && /\s/.test(withoutComments[j])) {
+        j++;
+      }
+      if (j < withoutComments.length && (withoutComments[j] === "}" || withoutComments[j] === "]")) {
+        continue;
+      }
+      cleaned += ch;
+    } else {
+      cleaned += ch;
+    }
+  }
+  return cleaned.trim();
+}
+
+function parseJsonLenient(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('MCP JSON is empty. Expected {"mcpServers": { ... }}.');
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    try {
+      return JSON.parse(stripJsonCommentsAndTrailingCommas(trimmed));
+    } catch (err: unknown) {
+      const baseMsg = err instanceof Error ? err.message : "Invalid JSON syntax";
+      const hasUnescapedWinPath =
+        /[A-Za-z]:\\(?!\\)/.test(trimmed) ||
+        /(?:^|[^\\])(?:\\\\)*\\(?![\\/"bfnrtu])/.test(trimmed);
+      if (hasUnescapedWinPath) {
+        throw new Error(
+          `${baseMsg} — Hint: Windows paths in JSON require escaped backslashes (\\\\) or forward slashes (/).`
+        );
+      }
+      throw new Error(baseMsg);
+    }
+  }
+}
+
+function toStandardMcpEntry(srv: MCPServerSpec): Record<string, unknown> {
+  if (srv.transport === "sse" || srv.transport === "http") {
+    return {
+      type: srv.transport,
+      url: srv.url || "",
+      ...(srv.headers && Object.keys(srv.headers).length > 0 ? { headers: srv.headers } : {}),
+      ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
+    };
+  }
+  return {
+    command: srv.command || "npx",
+    args: srv.args || [],
+    ...(srv.cwd && srv.cwd.trim() ? { cwd: srv.cwd.trim() } : {}),
+    ...(srv.env && Object.keys(srv.env).length > 0 ? { env: srv.env } : {}),
+  };
+}
+
+function formatMcpServersJson(servers: MCPServerSpec[]): string {
+  return JSON.stringify(
+    {
+      mcpServers: Object.fromEntries(servers.map((s) => [s.id, toStandardMcpEntry(s)])),
+    },
+    null,
+    2
+  );
+}
+
+function parseMcpServersPayload(
+  rawJson: string,
+  opts: { autoReplacePathPlaceholder: boolean; fallbackServerId?: string }
+): ParsedMcpServerSpec[] {
+  const parsed = parseJsonLenient(rawJson);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error('Expected a JSON object such as {"mcpServers": { ... }}.');
+  }
+  const rootObj = parsed as Record<string, unknown>;
+
+  let rawServersObj: Record<string, unknown>;
+  if (rootObj.mcpServers && typeof rootObj.mcpServers === "object" && !Array.isArray(rootObj.mcpServers)) {
+    rawServersObj = rootObj.mcpServers as Record<string, unknown>;
+  } else if (rootObj.mcp && typeof rootObj.mcp === "object" && !Array.isArray(rootObj.mcp)) {
+    rawServersObj = rootObj.mcp as Record<string, unknown>;
+  } else if (
+    opts.fallbackServerId &&
+    (typeof rootObj.command === "string" ||
+      Array.isArray(rootObj.command) ||
+      typeof rootObj.url === "string" ||
+      typeof rootObj.serverUrl === "string")
+  ) {
+    rawServersObj = { [opts.fallbackServerId]: rootObj };
+  } else {
+    rawServersObj = rootObj;
+  }
+
+  const entries = Object.entries(rawServersObj).filter(
+    ([, val]) => val && typeof val === "object" && !Array.isArray(val)
+  ) as Array<[string, Record<string, unknown>]>;
+
+  if (entries.length === 0) {
+    throw new Error("No MCP server entries found inside the JSON object.");
+  }
+
+  const deduped = new Map<string, ParsedMcpServerSpec>();
+  for (const [rawId, cfg] of entries) {
+    const id = rawId.trim().replace(/\s+/g, "-");
+    if (!id) continue;
+
+    const urlVal =
+      typeof cfg.url === "string"
+        ? cfg.url.trim()
+        : typeof cfg.serverUrl === "string"
+          ? cfg.serverUrl.trim()
+          : undefined;
+    const rawType =
+      typeof cfg.type === "string"
+        ? cfg.type.toLowerCase().trim()
+        : typeof cfg.transport === "string"
+          ? cfg.transport.toLowerCase().trim()
+          : "";
+    const transport: "stdio" | "sse" | "http" =
+      rawType === "sse"
+        ? "sse"
+        : rawType === "http"
+          ? "http"
+          : rawType === "stdio" || rawType === "local"
+            ? "stdio"
+            : urlVal || rawType === "remote"
+              ? "sse"
+              : "stdio";
+
+    let command: string | undefined = typeof cfg.command === "string" ? cfg.command : undefined;
+    let args: string[] = Array.isArray(cfg.args) ? cfg.args.map((a) => String(a)) : [];
+    if (Array.isArray(cfg.command) && cfg.command.length > 0) {
+      command = String(cfg.command[0]);
+      args = cfg.command.slice(1).map((a) => String(a));
+    }
+    if (opts.autoReplacePathPlaceholder) {
+      args = args.map((a) => (MCP_PATH_PLACEHOLDER_RE.test(a.trim()) ? "${WORKSPACE}" : a));
+    }
+
+    let cwd: string | undefined =
+      typeof cfg.cwd === "string" && cfg.cwd.trim() ? cfg.cwd.trim() : undefined;
+    if (cwd && opts.autoReplacePathPlaceholder && MCP_PATH_PLACEHOLDER_RE.test(cwd)) {
+      cwd = "${WORKSPACE}";
+    }
+
+    const rawEnv =
+      (cfg.env && typeof cfg.env === "object" && !Array.isArray(cfg.env) ? cfg.env : null) ||
+      (cfg.environment && typeof cfg.environment === "object" && !Array.isArray(cfg.environment)
+        ? cfg.environment
+        : null);
+    const env: Record<string, string> = {};
+    if (rawEnv) {
+      Object.entries(rawEnv as Record<string, unknown>).forEach(([k, v]) => {
+        if (k.trim()) env[k.trim()] = String(v ?? "");
+      });
+    }
+
+    const rawHeaders =
+      cfg.headers && typeof cfg.headers === "object" && !Array.isArray(cfg.headers)
+        ? cfg.headers
+        : null;
+    const headers: Record<string, string> = {};
+    if (rawHeaders) {
+      Object.entries(rawHeaders as Record<string, unknown>).forEach(([k, v]) => {
+        if (k.trim()) headers[k.trim()] = String(v ?? "");
+      });
+    }
+
+    const hasExplicitDescription =
+      typeof cfg.description === "string" && cfg.description.trim().length > 0;
+    const description = hasExplicitDescription
+      ? (cfg.description as string).trim()
+      : transport === "stdio"
+        ? `Stdio MCP server (${command || "npx"} ${args.slice(0, 2).join(" ")})`.trim()
+        : `Remote MCP server (${urlVal || transport})`;
+
+    deduped.set(id, {
+      id,
+      description,
+      transport,
+      command: transport === "stdio" ? command || "npx" : undefined,
+      args: transport === "stdio" ? args : [],
+      cwd: transport === "stdio" ? cwd : undefined,
+      url: transport !== "stdio" ? urlVal || "" : undefined,
+      headers: transport !== "stdio" ? headers : {},
+      env,
+      _hasExplicitDescription: hasExplicitDescription,
+    });
+  }
+
+  const results = Array.from(deduped.values());
+  if (results.length === 0) {
+    throw new Error("Could not parse any valid MCP server IDs.");
+  }
+  return results;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
@@ -76,7 +341,13 @@ export default function App() {
   >("inspector");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestBlueprintRef = useRef<AgentArchitecture | null>(null);
+  const pendingSaveBlueprintRef = useRef<AgentArchitecture | null>(null);
   const compilePreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    latestBlueprintRef.current = selectedBlueprint;
+  }, [selectedBlueprint]);
 
   // Custom Commands form state
   const [newCmdId, setNewCmdId] = useState<string>("");
@@ -85,14 +356,23 @@ export default function App() {
   const [newCmdAgent, setNewCmdAgent] = useState<string>("");
   const [editingCmdId, setEditingCmdId] = useState<string | null>(null);
 
-  // MCP JSON Importer modal state
+  // MCP JSON Importer modal & Inspector inline JSON state
   const [showMcpJsonModal, setShowMcpJsonModal] = useState<boolean>(false);
   const [mcpJsonInput, setMcpJsonInput] = useState<string>(
     `{\n  "mcpServers": {\n    "codegraph": {\n      "command": "npx",\n      "args": [\n        "-y",\n        "@cartographai/mcp-server-codegraph",\n        "/path/to/directory"\n      ]\n    }\n  }\n}`
   );
   const [mcpAutoReplacePathPlaceholder, setMcpAutoReplacePathPlaceholder] = useState<boolean>(true);
   const [mcpImportAssignAgents, setMcpImportAssignAgents] = useState<string[]>([]);
+  const [mcpImportMode, setMcpImportMode] = useState<"merge" | "replace_source" | "replace_all">("merge");
+  const [mcpJsonSourceId, setMcpJsonSourceId] = useState<string | null>(null);
   const [mcpJsonError, setMcpJsonError] = useState<string | null>(null);
+  const [mcpEnvDraft, setMcpEnvDraft] = useState<string>("");
+  const [mcpHeadersDraft, setMcpHeadersDraft] = useState<string>("");
+  const [mcpInlineScope, setMcpInlineScope] = useState<"single" | "all">("single");
+  const [mcpInlineJsonDraft, setMcpInlineJsonDraft] = useState<string>("");
+  const [mcpInlineDirty, setMcpInlineDirty] = useState<boolean>(false);
+  const [mcpInlineError, setMcpInlineError] = useState<string | null>(null);
+  const inlineDirtyRef = useRef<boolean>(false);
 
   // Save / Save-As Blueprint modal & collapsible left sidebar state
   const [showSaveBlueprintModal, setShowSaveBlueprintModal] = useState<boolean>(false);
@@ -534,7 +814,9 @@ export default function App() {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
+      pendingSaveBlueprintRef.current = null;
       const res = await api.getBlueprint(id);
+      latestBlueprintRef.current = res.blueprint;
       setSelectedBlueprint(res.blueprint);
       setRawYaml(res.raw_yaml);
       setSelectedNodeId(res.blueprint.orchestrator.id);
@@ -544,7 +826,36 @@ export default function App() {
     }
   };
 
+  const flushPendingBlueprintSave = async (force = false): Promise<AgentArchitecture | null> => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const target =
+      pendingSaveBlueprintRef.current ||
+      (force ? latestBlueprintRef.current || selectedBlueprint : null);
+    if (!target) {
+      return latestBlueprintRef.current || selectedBlueprint;
+    }
+    try {
+      setSaveStatus("saving");
+      const saved = await api.saveBlueprint({ blueprint: target });
+      if (pendingSaveBlueprintRef.current === target) {
+        pendingSaveBlueprintRef.current = null;
+      }
+      setRawYaml(saved.raw_yaml);
+      setSaveStatus("saved");
+      return saved.blueprint;
+    } catch (err: unknown) {
+      setSaveStatus("unsaved");
+      notify(err instanceof Error ? err.message : "Auto-save failed", "err");
+      throw err;
+    }
+  };
+
   const handleCanvasBlueprintChange = (updated: AgentArchitecture) => {
+    latestBlueprintRef.current = updated;
+    pendingSaveBlueprintRef.current = updated;
     setSelectedBlueprint(updated);
     setBlueprints((prev) =>
       prev.map((b) => (b.metadata.id === updated.metadata.id ? updated : b))
@@ -554,14 +865,8 @@ export default function App() {
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
     }
-    autoSaveTimerRef.current = setTimeout(async () => {
-      try {
-        const saved = await api.saveBlueprint({ blueprint: updated });
-        setRawYaml(saved.raw_yaml);
-        setSaveStatus("saved");
-      } catch {
-        setSaveStatus("unsaved");
-      }
+    autoSaveTimerRef.current = setTimeout(() => {
+      flushPendingBlueprintSave().catch(() => {});
     }, 700);
   };
 
@@ -615,6 +920,7 @@ export default function App() {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
+      pendingSaveBlueprintRef.current = null;
       setSaveStatus("saving");
       const updatedBp: AgentArchitecture = {
         ...selectedBlueprint,
@@ -632,6 +938,7 @@ export default function App() {
         payload.previous_id = selectedBlueprint.metadata.id;
       }
       const saved = await api.saveBlueprint(payload);
+      latestBlueprintRef.current = saved.blueprint;
       setSelectedBlueprint(saved.blueprint);
       setRawYaml(saved.raw_yaml);
       setBlueprints(await api.listBlueprints());
@@ -656,9 +963,11 @@ export default function App() {
         clearTimeout(autoSaveTimerRef.current);
         autoSaveTimerRef.current = null;
       }
+      pendingSaveBlueprintRef.current = null;
       setSaveStatus("saving");
       const payload = useRawYaml ? { raw_yaml: rawYaml } : { blueprint: selectedBlueprint! };
       const saved = await api.saveBlueprint(payload);
+      latestBlueprintRef.current = saved.blueprint;
       setSelectedBlueprint(saved.blueprint);
       setRawYaml(saved.raw_yaml);
       const bps = await api.listBlueprints();
@@ -1089,6 +1398,46 @@ export default function App() {
   const isOrchestratorSelected =
     !selectedNodeId || selectedNodeId === selectedBlueprint?.orchestrator.id;
 
+  const selectedMcpEnvKey = JSON.stringify(selectedMcpServer?.env || {});
+  const selectedMcpHeadersKey = JSON.stringify(selectedMcpServer?.headers || {});
+
+  useEffect(() => {
+    setMcpEnvDraft(
+      Object.entries(selectedMcpServer?.env || {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join("\n")
+    );
+  }, [selectedMcpServer?.id, selectedMcpEnvKey]);
+
+  useEffect(() => {
+    setMcpHeadersDraft(
+      Object.entries(selectedMcpServer?.headers || {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join("\n")
+    );
+  }, [selectedMcpServer?.id, selectedMcpHeadersKey]);
+
+  const inlineMcpComputedJson = useMemo(() => {
+    if (!selectedBlueprint) return "";
+    if (mcpInlineScope === "all") {
+      return formatMcpServersJson(selectedBlueprint.mcp_servers || []);
+    }
+    return selectedMcpServer ? formatMcpServersJson([selectedMcpServer]) : "";
+  }, [selectedBlueprint, selectedMcpServer, mcpInlineScope]);
+
+  useEffect(() => {
+    inlineDirtyRef.current = false;
+    setMcpInlineDirty(false);
+    setMcpInlineError(null);
+    setMcpInlineJsonDraft(inlineMcpComputedJson);
+  }, [selectedBlueprint?.metadata.id, selectedMcpServer?.id, mcpInlineScope]);
+
+  useEffect(() => {
+    if (!inlineDirtyRef.current) {
+      setMcpInlineJsonDraft(inlineMcpComputedJson);
+    }
+  }, [inlineMcpComputedJson]);
+
   const handleAddMcpServer = (assignToAgentId?: string) => {
     if (!selectedBlueprint) return;
     const existing = selectedBlueprint.mcp_servers || [];
@@ -1098,13 +1447,15 @@ export default function App() {
       nextIdx += 1;
     }
     const newId = `mcp_server_${nextIdx}`;
-    const newServer = {
+    const newServer: MCPServerSpec = {
       id: newId,
       description: "Custom MCP server exposing external tools or data",
       transport: "stdio" as const,
       command: "npx",
       args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      cwd: null,
       url: null,
+      headers: {},
       env: {},
     };
     const updated: AgentArchitecture = {
@@ -1224,131 +1575,242 @@ export default function App() {
     notify(`Deleted MCP server '${mcpId}'`);
   };
 
+  const applyParsedMcpServers = (
+    parsedServers: ParsedMcpServerSpec[],
+    options: {
+      mode: "merge" | "replace_source" | "replace_all";
+      sourceServerId?: string;
+      assignAgents?: string[] | null;
+      selectFirst?: boolean;
+    }
+  ): string[] => {
+    const bp = latestBlueprintRef.current || selectedBlueprint;
+    if (!bp) return [];
+
+    const existingServers = [...(bp.mcp_servers || [])];
+    const existingById = new Map(existingServers.map((m) => [m.id, m]));
+    const nextLayout = { ...(bp.visual_layout?.nodes || {}) };
+
+    const toCleanSpec = (incoming: ParsedMcpServerSpec): MCPServerSpec => {
+      const { _hasExplicitDescription, ...rest } = incoming;
+      const prev = existingById.get(rest.id);
+      if (!_hasExplicitDescription && prev?.description) {
+        return { ...rest, description: prev.description };
+      }
+      return rest;
+    };
+
+    const appliedIncoming = parsedServers.map(toCleanSpec);
+    const appliedIds = appliedIncoming.map((s) => s.id);
+    const incomingIdSet = new Set(appliedIds);
+
+    let nextServers: MCPServerSpec[] = [];
+    let nextOrchMcps = [...(bp.orchestrator.mcp_servers || [])];
+    let nextSubagents = bp.subagents.map((sa) => ({
+      ...sa,
+      mcp_servers: [...(sa.mcp_servers || [])],
+    }));
+
+    if (options.mode === "replace_source" && options.sourceServerId) {
+      const sourceId = options.sourceServerId;
+      const sourceIdx = existingServers.findIndex((m) => m.id === sourceId);
+      const sourceInIncoming = incomingIdSet.has(sourceId);
+      const sourcePos = nextLayout[sourceId];
+
+      if (sourceIdx >= 0) {
+        const before = existingServers
+          .slice(0, sourceIdx)
+          .filter((m) => !incomingIdSet.has(m.id));
+        const after = existingServers
+          .slice(sourceIdx + 1)
+          .filter((m) => !incomingIdSet.has(m.id));
+        nextServers = [...before, ...appliedIncoming, ...after];
+      } else {
+        const filtered = existingServers.filter(
+          (m) => m.id !== sourceId && !incomingIdSet.has(m.id)
+        );
+        nextServers = [...filtered, ...appliedIncoming];
+      }
+
+      if (!sourceInIncoming) {
+        delete nextLayout[sourceId];
+      }
+      appliedIncoming.forEach((srv, idx) => {
+        if (!nextLayout[srv.id]) {
+          if (idx === 0 && sourcePos && !sourceInIncoming) {
+            nextLayout[srv.id] = sourcePos;
+          } else if (sourcePos) {
+            nextLayout[srv.id] = { x: sourcePos.x, y: sourcePos.y + idx * 125 };
+          } else {
+            nextLayout[srv.id] = { x: 700, y: 260 + idx * 125 };
+          }
+        }
+      });
+
+      const updateAgentMcps = (agentId: string, current: string[]): string[] => {
+        const hadSource = current.includes(sourceId);
+        if (options.assignAgents == null) {
+          const base = sourceInIncoming ? [...current] : current.filter((id) => id !== sourceId);
+          if (!hadSource) return base;
+          const idsToTransfer = sourceInIncoming
+            ? appliedIds.filter((id) => !existingById.has(id))
+            : appliedIds;
+          return Array.from(new Set([...base, ...idsToTransfer]));
+        }
+        const base = current.filter((id) => id !== sourceId && !incomingIdSet.has(id));
+        return options.assignAgents.includes(agentId)
+          ? Array.from(new Set([...base, ...appliedIds]))
+          : base;
+      };
+
+      nextOrchMcps = updateAgentMcps(bp.orchestrator.id, nextOrchMcps);
+      nextSubagents = nextSubagents.map((sa) => ({
+        ...sa,
+        mcp_servers: updateAgentMcps(sa.id, sa.mcp_servers || []),
+      }));
+    } else if (options.mode === "replace_all") {
+      nextServers = appliedIncoming;
+      const removedServers = existingServers.filter((m) => !incomingIdSet.has(m.id));
+      const removedIdSet = new Set(removedServers.map((m) => m.id));
+      const newIds = appliedIds.filter((id) => !existingById.has(id));
+      const singleRemovedPos =
+        removedServers.length === 1 ? nextLayout[removedServers[0].id] : undefined;
+
+      for (const removed of removedServers) {
+        delete nextLayout[removed.id];
+      }
+      appliedIncoming.forEach((srv, idx) => {
+        if (!nextLayout[srv.id]) {
+          if (idx === 0 && singleRemovedPos) {
+            nextLayout[srv.id] = singleRemovedPos;
+          } else {
+            nextLayout[srv.id] = { x: 700, y: 260 + idx * 125 };
+          }
+        }
+      });
+
+      const singlePlaceholderRemovedId =
+        existingServers.length === 1 && removedServers.length === 1 ? removedServers[0].id : null;
+
+      const updateAgentMcpsAll = (agentId: string, current: string[]): string[] => {
+        const surviving = current.filter((id) => incomingIdSet.has(id));
+        if (options.assignAgents != null) {
+          if (options.assignAgents.includes(agentId)) {
+            return Array.from(new Set([...surviving, ...appliedIds]));
+          }
+          return surviving;
+        }
+        if (singlePlaceholderRemovedId && current.includes(singlePlaceholderRemovedId)) {
+          return Array.from(new Set([...surviving, ...newIds]));
+        }
+        return surviving.filter((id) => !removedIdSet.has(id));
+      };
+
+      nextOrchMcps = updateAgentMcpsAll(bp.orchestrator.id, nextOrchMcps);
+      nextSubagents = nextSubagents.map((sa) => ({
+        ...sa,
+        mcp_servers: updateAgentMcpsAll(sa.id, sa.mcp_servers || []),
+      }));
+    } else {
+      // "merge" mode: upsert incoming IDs and assign checked agents
+      nextServers = [...existingServers];
+      appliedIncoming.forEach((srv, idx) => {
+        const existingIdx = nextServers.findIndex((m) => m.id === srv.id);
+        if (existingIdx >= 0) {
+          nextServers[existingIdx] = srv;
+        } else {
+          nextServers.push(srv);
+          if (!nextLayout[srv.id]) {
+            nextLayout[srv.id] = { x: 700, y: 260 + (nextServers.length - 1 + idx) * 125 };
+          }
+        }
+      });
+
+      if (options.assignAgents && options.assignAgents.length > 0) {
+        if (options.assignAgents.includes(bp.orchestrator.id)) {
+          nextOrchMcps = Array.from(new Set([...nextOrchMcps, ...appliedIds]));
+        }
+        nextSubagents = nextSubagents.map((sa) =>
+          options.assignAgents!.includes(sa.id)
+            ? { ...sa, mcp_servers: Array.from(new Set([...(sa.mcp_servers || []), ...appliedIds])) }
+            : sa
+        );
+      }
+    }
+
+    handleCanvasBlueprintChange({
+      ...bp,
+      mcp_servers: nextServers,
+      orchestrator: { ...bp.orchestrator, mcp_servers: nextOrchMcps },
+      subagents: nextSubagents,
+      visual_layout: { nodes: nextLayout },
+    });
+
+    if (
+      options.selectFirst ||
+      (selectedNodeId && !nextServers.some((m) => m.id === selectedNodeId) && existingById.has(selectedNodeId))
+    ) {
+      setSelectedNodeId(appliedIds[0]);
+    }
+    return appliedIds;
+  };
+
+  const handleApplyInlineMcpJson = (opts: { silentIfUnchanged?: boolean } = {}) => {
+    if (!selectedBlueprint || !selectedMcpServer) return;
+    if (opts.silentIfUnchanged && mcpInlineJsonDraft.trim() === inlineMcpComputedJson.trim()) {
+      inlineDirtyRef.current = false;
+      setMcpInlineDirty(false);
+      setMcpInlineError(null);
+      return;
+    }
+    setMcpInlineError(null);
+    try {
+      const parsedServers = parseMcpServersPayload(mcpInlineJsonDraft, {
+        autoReplacePathPlaceholder: false,
+        fallbackServerId: mcpInlineScope === "single" ? selectedMcpServer.id : undefined,
+      });
+      const appliedIds = applyParsedMcpServers(
+        parsedServers,
+        mcpInlineScope === "single"
+          ? {
+              mode: "replace_source",
+              sourceServerId: selectedMcpServer.id,
+              assignAgents: null,
+            }
+          : {
+              mode: "replace_all",
+              assignAgents: null,
+            }
+      );
+      inlineDirtyRef.current = false;
+      setMcpInlineDirty(false);
+      setMcpInlineError(null);
+      notify(`Applied MCP JSON (${appliedIds.join(", ")})`);
+    } catch (err: unknown) {
+      setMcpInlineError(err instanceof Error ? err.message : "Invalid MCP JSON format");
+    }
+  };
+
   const handleImportMcpJson = () => {
     if (!selectedBlueprint) return;
     setMcpJsonError(null);
     try {
-      // Lenient JSON cleanup: strip // and /* */ comments and trailing commas before } or ]
-      const cleaned = mcpJsonInput
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/^\s*\/\/.*$/gm, "")
-        .replace(/,\s*([}\]])/g, "$1")
-        .trim();
-      const parsed = JSON.parse(cleaned);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error('Expected a JSON object such as {"mcpServers": { ... }}.');
-      }
-
-      const rawServersObj: Record<string, Record<string, unknown>> =
-        parsed.mcpServers && typeof parsed.mcpServers === "object"
-          ? parsed.mcpServers
-          : parsed.mcp && typeof parsed.mcp === "object"
-            ? parsed.mcp
-            : parsed;
-
-      const entries = Object.entries(rawServersObj).filter(
-        ([, val]) => val && typeof val === "object" && !Array.isArray(val)
-      );
-      if (entries.length === 0) {
-        throw new Error("No MCP server entries found inside the JSON object.");
-      }
-
-      const pathPlaceholderRe = /^(\/path\/to\/[a-z0-9._-]+|<path-to-[a-z0-9._-]+>|<workspace>|<project-dir>)$/i;
-      const existingServers = [...(selectedBlueprint.mcp_servers || [])];
-      const nextLayout = { ...(selectedBlueprint.visual_layout?.nodes || {}) };
-      const importedIds: string[] = [];
-
-      entries.forEach(([rawId, cfg], idx) => {
-        const id = rawId.trim().replace(/\s+/g, "-").toLowerCase();
-        if (!id) return;
-        const urlVal =
-          typeof cfg.url === "string"
-            ? cfg.url
-            : typeof cfg.serverUrl === "string"
-              ? cfg.serverUrl
-              : undefined;
-        const rawType = typeof cfg.type === "string" ? cfg.type.toLowerCase() : "";
-        const transport: "stdio" | "sse" | "http" =
-          urlVal || rawType === "sse" || rawType === "http" || rawType === "remote"
-            ? rawType === "http"
-              ? "http"
-              : "sse"
-            : "stdio";
-
-        let command: string | undefined = typeof cfg.command === "string" ? cfg.command : undefined;
-        let args: string[] = Array.isArray(cfg.args) ? cfg.args.map((a) => String(a)) : [];
-        if (Array.isArray(cfg.command) && cfg.command.length > 0) {
-          command = String(cfg.command[0]);
-          args = cfg.command.slice(1).map((a) => String(a));
-        }
-        if (mcpAutoReplacePathPlaceholder) {
-          args = args.map((a) => (pathPlaceholderRe.test(a.trim()) ? "${WORKSPACE}" : a));
-        }
-
-        const rawEnv =
-          (cfg.env && typeof cfg.env === "object" ? cfg.env : null) ||
-          (cfg.environment && typeof cfg.environment === "object" ? cfg.environment : null);
-        const env: Record<string, string> = {};
-        if (rawEnv) {
-          Object.entries(rawEnv as Record<string, unknown>).forEach(([k, v]) => {
-            if (k.trim()) env[k.trim()] = String(v ?? "");
-          });
-        }
-
-        const desc =
-          typeof cfg.description === "string" && cfg.description.trim()
-            ? cfg.description.trim()
-            : transport === "stdio"
-              ? `Stdio MCP server (${command || "npx"} ${args.slice(0, 2).join(" ")})`.trim()
-              : `Remote MCP server (${urlVal || transport})`;
-
-        const serverSpec = {
-          id,
-          description: desc,
-          transport,
-          command: transport === "stdio" ? command || "npx" : undefined,
-          args: transport === "stdio" ? args : [],
-          url: transport !== "stdio" ? urlVal || "" : undefined,
-          env,
-        };
-
-        const existingIdx = existingServers.findIndex((m) => m.id === id);
-        if (existingIdx >= 0) {
-          existingServers[existingIdx] = serverSpec;
-        } else {
-          existingServers.push(serverSpec);
-          nextLayout[id] = { x: 700, y: 260 + (existingServers.length - 1 + idx) * 125 };
-        }
-        importedIds.push(id);
+      const parsedServers = parseMcpServersPayload(mcpJsonInput, {
+        autoReplacePathPlaceholder: mcpAutoReplacePathPlaceholder,
+        fallbackServerId: mcpJsonSourceId || undefined,
       });
-
-      if (importedIds.length === 0) {
-        throw new Error("Could not parse any valid MCP server IDs.");
-      }
-
-      const orchAssign = mcpImportAssignAgents.includes(selectedBlueprint.orchestrator.id);
-      const nextOrchMcps = orchAssign
-        ? Array.from(new Set([...(selectedBlueprint.orchestrator.mcp_servers || []), ...importedIds]))
-        : selectedBlueprint.orchestrator.mcp_servers || [];
-
-      const nextSubagents = selectedBlueprint.subagents.map((sa) =>
-        mcpImportAssignAgents.includes(sa.id)
-          ? { ...sa, mcp_servers: Array.from(new Set([...(sa.mcp_servers || []), ...importedIds])) }
-          : sa
-      );
-
-      handleCanvasBlueprintChange({
-        ...selectedBlueprint,
-        mcp_servers: existingServers,
-        orchestrator: { ...selectedBlueprint.orchestrator, mcp_servers: nextOrchMcps },
-        subagents: nextSubagents,
-        visual_layout: { nodes: nextLayout },
+      const effectiveMode =
+        mcpImportMode === "replace_source" && !mcpJsonSourceId ? "merge" : mcpImportMode;
+      const appliedIds = applyParsedMcpServers(parsedServers, {
+        mode: effectiveMode,
+        sourceServerId: mcpJsonSourceId || undefined,
+        assignAgents: mcpImportAssignAgents,
+        selectFirst: true,
       });
-      setSelectedNodeId(importedIds[0]);
       setStudioRightPanel("inspector");
       setShowMcpJsonModal(false);
       notify(
-        `Imported ${importedIds.length} MCP server(s): ${importedIds.join(", ")}` +
+        `Applied ${appliedIds.length} MCP server(s): ${appliedIds.join(", ")}` +
           (mcpImportAssignAgents.length > 0 ? ` (assigned to ${mcpImportAssignAgents.join(", ")})` : "")
       );
     } catch (err: unknown) {
@@ -1712,6 +2174,9 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => {
+                        setMcpJsonSourceId(null);
+                        setMcpImportMode("merge");
+                        setMcpImportAssignAgents([]);
                         setMcpJsonError(null);
                         setShowMcpJsonModal(true);
                       }}
@@ -1885,7 +2350,13 @@ export default function App() {
                   return (
                     <button
                       key={p.id}
-                      onClick={() => setStudioRightPanel(p.id as typeof studioRightPanel)}
+                      onClick={() => {
+                        const nextPanel = p.id as typeof studioRightPanel;
+                        setStudioRightPanel(nextPanel);
+                        if (nextPanel === "yaml") {
+                          flushPendingBlueprintSave().catch(() => {});
+                        }
+                      }}
                       className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${studioRightPanel === p.id
                         ? "border-indigo-500 text-white bg-slate-900"
                         : "border-transparent text-slate-400 hover:text-slate-200"
@@ -2875,6 +3346,56 @@ export default function App() {
                               className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono"
                             />
                           </div>
+                          <div className="col-span-2">
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="text-slate-400">
+                                Working Directory (<code>cwd</code>)
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCanvasBlueprintChange({
+                                    ...selectedBlueprint,
+                                    mcp_servers: (selectedBlueprint.mcp_servers || []).map((m) =>
+                                      m.id === selectedMcpServer.id ? { ...m, cwd: "${WORKSPACE}" } : m
+                                    ),
+                                  })
+                                }
+                                className="px-1.5 py-0.5 rounded bg-purple-950/80 hover:bg-purple-900 border border-purple-700/60 text-purple-200 text-[10px] font-mono cursor-pointer"
+                                title="Set working directory to ${WORKSPACE}"
+                              >
+                                + {"${WORKSPACE}"}
+                              </button>
+                            </div>
+                            <input
+                              value={selectedMcpServer.cwd || ""}
+                              onChange={(e) =>
+                                handleCanvasBlueprintChange({
+                                  ...selectedBlueprint,
+                                  mcp_servers: (selectedBlueprint.mcp_servers || []).map((m) =>
+                                    m.id === selectedMcpServer.id
+                                      ? { ...m, cwd: e.target.value.trim() ? e.target.value : undefined }
+                                      : m
+                                  ),
+                                })
+                              }
+                              onBlur={(e) => {
+                                const trimmed = e.target.value.trim();
+                                if ((selectedMcpServer.cwd || "") !== trimmed) {
+                                  handleCanvasBlueprintChange({
+                                    ...selectedBlueprint,
+                                    mcp_servers: (selectedBlueprint.mcp_servers || []).map((m) =>
+                                      m.id === selectedMcpServer.id
+                                        ? { ...m, cwd: trimmed || undefined }
+                                        : m
+                                    ),
+                                  });
+                                }
+                              }}
+                              placeholder={"D:\\Projects\\MyApp or ${WORKSPACE}"}
+                              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-[11px]"
+                            />
+                          </div>
                           <div className="col-span-3">
                             <div className="flex items-center justify-between mb-1">
                               <label className="text-slate-400">
@@ -2933,21 +3454,55 @@ export default function App() {
                           </div>
                         </div>
                       ) : (
-                        <div>
-                          <label className="block text-slate-400 mb-1">Remote MCP Endpoint URL</label>
-                          <input
-                            value={selectedMcpServer.url || ""}
-                            onChange={(e) =>
-                              handleCanvasBlueprintChange({
-                                ...selectedBlueprint,
-                                mcp_servers: (selectedBlueprint.mcp_servers || []).map((m) =>
-                                  m.id === selectedMcpServer.id ? { ...m, url: e.target.value } : m
-                                ),
-                              })
-                            }
-                            placeholder="https://mcp.internal.company.com/sse"
-                            className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 font-mono text-purple-200"
-                          />
+                        <div className="space-y-2">
+                          <div>
+                            <label className="block text-slate-400 mb-1">Remote MCP Endpoint URL</label>
+                            <input
+                              value={selectedMcpServer.url || ""}
+                              onChange={(e) =>
+                                handleCanvasBlueprintChange({
+                                  ...selectedBlueprint,
+                                  mcp_servers: (selectedBlueprint.mcp_servers || []).map((m) =>
+                                    m.id === selectedMcpServer.id ? { ...m, url: e.target.value } : m
+                                  ),
+                                })
+                              }
+                              placeholder="https://mcp.internal.company.com/sse"
+                              className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 font-mono text-purple-200"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-slate-400 mb-1">
+                              HTTP Headers (one per line: <code>Header-Name: value</code>)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={mcpHeadersDraft}
+                              onChange={(e) => setMcpHeadersDraft(e.target.value)}
+                              onBlur={(e) => {
+                                const nextHeaders: Record<string, string> = {};
+                                e.target.value.split("\n").forEach((line) => {
+                                  const colonIdx = line.indexOf(":");
+                                  const eqIdx = line.indexOf("=");
+                                  const idx =
+                                    colonIdx > 0 && (eqIdx < 0 || colonIdx < eqIdx) ? colonIdx : eqIdx;
+                                  if (idx > 0) {
+                                    const k = line.slice(0, idx).trim();
+                                    const v = line.slice(idx + 1).trim();
+                                    if (k) nextHeaders[k] = v;
+                                  }
+                                });
+                                handleCanvasBlueprintChange({
+                                  ...selectedBlueprint,
+                                  mcp_servers: (selectedBlueprint.mcp_servers || []).map((m) =>
+                                    m.id === selectedMcpServer.id ? { ...m, headers: nextHeaders } : m
+                                  ),
+                                });
+                              }}
+                              placeholder={"Authorization: Bearer ${API_TOKEN}\nX-Tenant-Id: engineering"}
+                              className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 font-mono text-[11px]"
+                            />
+                          </div>
                         </div>
                       )}
 
@@ -2957,10 +3512,8 @@ export default function App() {
                         </label>
                         <textarea
                           rows={3}
-                          key={`mcp-env-${selectedMcpServer.id}`}
-                          defaultValue={Object.entries(selectedMcpServer.env || {})
-                            .map(([k, v]) => `${k}=${v}`)
-                            .join("\n")}
+                          value={mcpEnvDraft}
+                          onChange={(e) => setMcpEnvDraft(e.target.value)}
                           onBlur={(e) => {
                             const nextEnv: Record<string, string> = {};
                             e.target.value.split("\n").forEach((line) => {
@@ -3011,67 +3564,131 @@ export default function App() {
                         ))}
                       </div>
 
-                      {/* Live JSON Preview & Paste JSON Shortcut */}
-                      <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                            Standard mcpServers JSON Preview
-                          </span>
-                          <button
-                            onClick={() => {
-                              const entry: Record<string, unknown> =
-                                selectedMcpServer.transport === "stdio"
-                                  ? {
-                                      command: selectedMcpServer.command || "npx",
-                                      args: selectedMcpServer.args || [],
-                                      ...(Object.keys(selectedMcpServer.env || {}).length > 0
-                                        ? { env: selectedMcpServer.env }
-                                        : {}),
-                                    }
-                                  : {
-                                      type: selectedMcpServer.transport,
-                                      url: selectedMcpServer.url || "",
-                                      ...(Object.keys(selectedMcpServer.env || {}).length > 0
-                                        ? { env: selectedMcpServer.env }
-                                        : {}),
-                                    };
-                              setMcpJsonInput(
-                                JSON.stringify({ mcpServers: { [selectedMcpServer.id]: entry } }, null, 2)
-                              );
-                              setMcpJsonError(null);
-                              setShowMcpJsonModal(true);
-                            }}
-                            className="text-[10px] text-purple-300 hover:text-purple-200 underline cursor-pointer"
-                          >
-                            Edit / Paste JSON
-                          </button>
+                      {/* Editable Standard mcpServers JSON & Modal Shortcut */}
+                      <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                              Standard mcpServers JSON
+                            </span>
+                            {mcpInlineDirty && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-700/60 text-amber-300 text-[9px] font-semibold">
+                                Unsaved edits
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <div className="inline-flex rounded-md bg-slate-900 border border-slate-800 p-0.5 text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (inlineDirtyRef.current) return;
+                                  setMcpInlineScope("single");
+                                }}
+                                className={`px-2 py-0.5 rounded cursor-pointer ${
+                                  mcpInlineScope === "single"
+                                    ? "bg-purple-600 text-white font-semibold"
+                                    : "text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                This Server
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (inlineDirtyRef.current) return;
+                                  setMcpInlineScope("all");
+                                }}
+                                className={`px-2 py-0.5 rounded cursor-pointer ${
+                                  mcpInlineScope === "all"
+                                    ? "bg-purple-600 text-white font-semibold"
+                                    : "text-slate-400 hover:text-slate-200"
+                                }`}
+                              >
+                                All Servers ({(selectedBlueprint.mcp_servers || []).length})
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const assigned = [
+                                  ...((selectedBlueprint.orchestrator.mcp_servers || []).includes(selectedMcpServer.id)
+                                    ? [selectedBlueprint.orchestrator.id]
+                                    : []),
+                                  ...selectedBlueprint.subagents
+                                    .filter((sa) => (sa.mcp_servers || []).includes(selectedMcpServer.id))
+                                    .map((sa) => sa.id),
+                                ];
+                                setMcpJsonSourceId(selectedMcpServer.id);
+                                setMcpImportAssignAgents(assigned);
+                                setMcpImportMode("replace_source");
+                                setMcpJsonInput(formatMcpServersJson([selectedMcpServer]));
+                                setMcpJsonError(null);
+                                setShowMcpJsonModal(true);
+                              }}
+                              className="text-[10px] text-purple-300 hover:text-purple-200 underline cursor-pointer"
+                            >
+                              Edit / Paste JSON
+                            </button>
+                          </div>
                         </div>
-                        <pre className="p-2 rounded bg-slate-900/80 border border-slate-800/80 font-mono text-[10px] text-emerald-300 overflow-x-auto whitespace-pre">
-                          {JSON.stringify(
-                            {
-                              mcpServers: {
-                                [selectedMcpServer.id]:
-                                  selectedMcpServer.transport === "stdio"
-                                    ? {
-                                        command: selectedMcpServer.command || "npx",
-                                        args: selectedMcpServer.args || [],
-                                        ...(Object.keys(selectedMcpServer.env || {}).length > 0
-                                          ? { env: selectedMcpServer.env }
-                                          : {}),
-                                      }
-                                    : {
-                                        type: selectedMcpServer.transport,
-                                        url: selectedMcpServer.url || "",
-                                        ...(Object.keys(selectedMcpServer.env || {}).length > 0
-                                          ? { env: selectedMcpServer.env }
-                                          : {}),
-                                      },
-                              },
-                            },
-                            null,
-                            2
-                          )}
-                        </pre>
+                        <textarea
+                          rows={10}
+                          spellCheck={false}
+                          value={mcpInlineJsonDraft}
+                          onChange={(e) => {
+                            inlineDirtyRef.current = true;
+                            setMcpInlineJsonDraft(e.target.value);
+                            setMcpInlineDirty(true);
+                            setMcpInlineError(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                              e.preventDefault();
+                              handleApplyInlineMcpJson();
+                            }
+                          }}
+                          onBlur={() => {
+                            if (inlineDirtyRef.current) {
+                              handleApplyInlineMcpJson({ silentIfUnchanged: true });
+                            }
+                          }}
+                          className="w-full p-2 rounded bg-slate-900/90 border border-slate-800 focus:border-purple-500 focus:outline-none font-mono text-[10px] text-emerald-300 leading-relaxed"
+                        />
+                        {mcpInlineError && (
+                          <div className="p-2 rounded bg-rose-950/70 border border-rose-700/70 text-rose-200 text-[10px]">
+                            {mcpInlineError}
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] text-slate-500">
+                            Edit JSON directly and click Apply (or Ctrl+Enter / blur).
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                inlineDirtyRef.current = false;
+                                setMcpInlineJsonDraft(inlineMcpComputedJson);
+                                setMcpInlineDirty(false);
+                                setMcpInlineError(null);
+                              }}
+                              disabled={!mcpInlineDirty && !mcpInlineError}
+                              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 text-[10px] font-semibold cursor-pointer disabled:cursor-default"
+                            >
+                              Revert
+                            </button>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleApplyInlineMcpJson()}
+                              className="px-2.5 py-1 rounded bg-purple-600 hover:bg-purple-500 text-white text-[10px] font-semibold cursor-pointer"
+                            >
+                              Apply JSON
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -4131,9 +4748,9 @@ export default function App() {
                             onClick={async () => {
                               const targetPath = exportDir.trim() || ".";
                               try {
-                                await api.saveBlueprint({ blueprint: selectedBlueprint });
+                                const savedBp = (await flushPendingBlueprintSave(true)) || selectedBlueprint;
                                 const res = await api.exportBlueprint(
-                                  selectedBlueprint.metadata.id,
+                                  savedBp.metadata.id,
                                   previewHarness,
                                   targetPath,
                                   selectedTask?.id,
@@ -6568,7 +7185,9 @@ export default function App() {
                   Import MCP Server JSON Configuration
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
-                  Paste standard <code>{`{"mcpServers": { ... }}`}</code> JSON from any MCP README (trailing commas supported).
+                  Paste standard <code>{`{"mcpServers": { ... }}`}</code> JSON (supports comments, trailing commas,{" "}
+                  <code>cwd</code>, <code>headers</code>, <code>env</code>, and Windows <code>\\</code> or{" "}
+                  <code>/</code> paths).
                 </div>
               </div>
               <button
@@ -6577,6 +7196,34 @@ export default function App() {
               >
                 ✕
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-lg bg-slate-950 border border-slate-800">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-purple-300 mr-1">
+                Apply Mode:
+              </span>
+              {(
+                [
+                  { id: "merge", label: "Merge / Upsert" },
+                  ...(mcpJsonSourceId
+                    ? [{ id: "replace_source", label: `Replace "${mcpJsonSourceId}"` }]
+                    : []),
+                  { id: "replace_all", label: "Replace All MCPs" },
+                ] as Array<{ id: "merge" | "replace_source" | "replace_all"; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setMcpImportMode(opt.id)}
+                  className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                    mcpImportMode === opt.id
+                      ? "bg-purple-600/30 border-purple-400 text-purple-200 font-semibold"
+                      : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
 
             <textarea
@@ -6661,7 +7308,11 @@ export default function App() {
                 onClick={handleImportMcpJson}
                 className="px-4 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold cursor-pointer"
               >
-                Import &amp; Upsert MCP Server(s)
+                {mcpImportMode === "replace_source" && mcpJsonSourceId
+                  ? `Replace "${mcpJsonSourceId}"`
+                  : mcpImportMode === "replace_all"
+                    ? "Replace All MCPs"
+                    : "Import & Upsert MCP Server(s)"}
               </button>
             </div>
           </div>

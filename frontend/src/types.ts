@@ -92,7 +92,9 @@ export interface MCPServerSpec {
   transport: "stdio" | "sse" | "http";
   command?: string | null;
   args: string[];
+  cwd?: string | null;
   url?: string | null;
+  headers?: Record<string, string>;
   env: Record<string, string>;
 }
 
