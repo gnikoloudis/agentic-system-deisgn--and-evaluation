@@ -49,7 +49,7 @@ class AntigravityAdapter(HarnessAdapter):
             build_standard_mcp_servers_map,
             is_tba_architecture,
             load_skill_bundle_files,
-            render_agent_runtime_constraints_markdown,
+            render_subagent_system_prompt_body,
             resolve_effective_skill_slug,
         )
 
@@ -79,15 +79,15 @@ class AntigravityAdapter(HarnessAdapter):
         for sa in blueprint.subagents:
             resolved_m = self.resolve_agent_model(sa)
             agy_enum = self._to_agy_subagent_model_enum(resolved_m, sa.model)
-            sa_skills = blueprint.skills_for_agent(sa.id)
-            sa_constraints_md = render_agent_runtime_constraints_markdown(sa, sa_skills, resolved_m)
+            eff_role = blueprint.effective_role_description(sa)
+            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, resolved_m).strip()
             enable_write_or_shell = sa.permissions.allow_write or sa.permissions.allow_shell
             subagent_specs_lines.extend(
                 [
                     f"### Subagent `{sa.id}` — {sa.name}",
                     "- **`define_subagent` Parameters**:",
                     f"  - `Name`: `\"{sa.id}\"`",
-                    f"  - `Description`: {json.dumps(sa.role)}",
+                    f"  - `Description`: {json.dumps(eff_role)}",
                     f"  - `EnableWriteTools`: `{str(enable_write_or_shell).lower()}` (Write: `{sa.permissions.allow_write}`, Shell: `{sa.permissions.allow_shell}`)",
                     f"  - `EnableMCPTools`: `{str(len(sa.mcp_servers) > 0).lower()}`"
                     + (
@@ -98,8 +98,7 @@ class AntigravityAdapter(HarnessAdapter):
                     f"- **`invoke_subagent` Model**: `\"{agy_enum}\"` (Configured Model: `{resolved_m}`, Max Turns: `{sa.max_turns}`)",
                     "- **`SystemPrompt`**:",
                     "```markdown",
-                    sa.system_prompt.strip(),
-                    sa_constraints_md.strip(),
+                    sa_prompt_body,
                     "```",
                     "",
                 ]
@@ -149,10 +148,10 @@ class AntigravityAdapter(HarnessAdapter):
         # 4. Subagents -> .agents/plugins/<arch_id>/agents/<id>.md
         for sa in blueprint.subagents:
             model_tier = self.resolve_agent_model(sa)
-            sa_desc = json.dumps(f"{sa.name} — {sa.role}")
+            eff_role = blueprint.effective_role_description(sa)
+            sa_desc = json.dumps(f"{sa.name} — {eff_role}")
             enable_mcp = len(sa.mcp_servers) > 0
-            sa_skills = blueprint.skills_for_agent(sa.id)
-            sa_constraints_md = render_agent_runtime_constraints_markdown(sa, sa_skills, model_tier)
+            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, model_tier)
             tools_str = ", ".join(sa.tools)
             subagent_md = (
                 "---\n"
@@ -167,8 +166,7 @@ class AntigravityAdapter(HarnessAdapter):
                 f"enable_mcp_tools: {str(enable_mcp).lower()}\n"
                 "---\n\n"
                 f"# {sa.name} (`{sa.id}`)\n\n"
-                f"{sa.system_prompt.strip()}\n"
-                f"{sa_constraints_md}"
+                f"{sa_prompt_body}"
             )
             files.append(
                 CompiledFile(

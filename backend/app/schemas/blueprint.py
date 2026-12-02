@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from app.utils.unicode import SanitizedBaseModel, sanitize_unicode_data
 
@@ -68,10 +68,32 @@ class OrchestratorSpec(SanitizedBaseModel):
     budgets: ExecutionBudgets = Field(default_factory=ExecutionBudgets)
 
 
+class RoleSpec(SanitizedBaseModel):
+    id: str = Field(..., description="Unique role slug within the blueprint")
+    name: str = Field(..., description="Human-readable role title")
+    description: str = Field(
+        default="",
+        description="Routing summary used by orchestrator, canvas card, and compiled roster",
+    )
+    instructions: str = Field(
+        default="",
+        description="Reusable role guidance compiled into ## Role Definition",
+    )
+    default_model: Optional[str] = Field(default=None)
+    default_tools: Optional[List[str]] = Field(default=None)
+    default_permissions: Optional[AgentPermissions] = Field(default=None)
+
+    @field_validator("description", "instructions", mode="before")
+    @classmethod
+    def _coerce_none_text(cls, v: Any) -> Any:
+        return "" if v is None else v
+
+
 class SubagentSpec(SanitizedBaseModel):
     id: str = Field(..., description="Subagent identifier (used in filename & invocation)")
     name: str = Field(..., description="Display name of the subagent")
-    role: str = Field(..., description="Short role description used by orchestrator to route tasks")
+    role_id: Optional[str] = Field(default=None, description="Optional reusable RoleSpec.id link")
+    role: str = Field(default="", description="Short role description used by orchestrator to route tasks")
     model: str = Field(
         default="coding",
         description="Model tier ('default', 'reasoning', 'coding', 'fast') or explicit model ID",
@@ -90,6 +112,19 @@ class SubagentSpec(SanitizedBaseModel):
     )
     permissions: AgentPermissions = Field(default_factory=AgentPermissions)
     max_turns: int = Field(default=20, ge=1, le=200)
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _coerce_none_role(cls, v: Any) -> Any:
+        return "" if v is None else v
+
+    @field_validator("role_id", mode="before")
+    @classmethod
+    def _normalize_role_id(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
 
 
 class SkillSpec(SanitizedBaseModel):
@@ -208,6 +243,7 @@ class AgentArchitecture(SanitizedBaseModel):
     metadata: BlueprintMetadata
     orchestrator: OrchestratorSpec = Field(default_factory=OrchestratorSpec)
     subagents: List[SubagentSpec] = Field(default_factory=list)
+    roles: List[RoleSpec] = Field(default_factory=list)
     skills: List[SkillSpec] = Field(default_factory=list)
     commands: List[CommandSpec] = Field(default_factory=list)
     hooks: List[HookSpec] = Field(default_factory=list)
@@ -224,6 +260,8 @@ class AgentArchitecture(SanitizedBaseModel):
             return data
 
         data = dict(data)
+        if "roles" in data and data["roles"] is None:
+            data["roles"] = []
         raw_top_mcps = list(data.get("mcp_servers") or [])
         existing_top_ids: set[str] = set()
         for item in raw_top_mcps:
@@ -348,6 +386,20 @@ class AgentArchitecture(SanitizedBaseModel):
         return data
 
     @model_validator(mode="after")
+    def validate_unique_role_ids(self) -> "AgentArchitecture":
+        """Strip and enforce non-empty, unique role IDs within `self.roles` (dangling `subagent.role_id` stays non-blocking)."""
+        seen_ids: set[str] = set()
+        for r in self.roles:
+            cleaned = (r.id or "").strip()
+            if not cleaned:
+                raise ValueError("Role id must be non-empty.")
+            if cleaned in seen_ids:
+                raise ValueError(f"Duplicate role id '{cleaned}' in blueprint roles.")
+            seen_ids.add(cleaned)
+            r.id = cleaned
+        return self
+
+    @model_validator(mode="after")
     def normalize_topology_edges(self) -> "AgentArchitecture":
         """Canonicalize topology edges: separate agent-to-agent handoffs from skill bindings,
         auto-flip reversed skill->agent edges, prune dangling/duplicate edges, and renumber handoff steps 1..N."""
@@ -446,6 +498,23 @@ class AgentArchitecture(SanitizedBaseModel):
         """Return SkillSpec objects explicitly bound to `agent_id`, sorted by skill ID."""
         bound_ids = {e.target for e in self.skill_binding_edges() if e.source == agent_id}
         return sorted([sk for sk in self.skills if sk.id in bound_ids], key=lambda sk: sk.id.lower())
+
+    def role_for_subagent(self, sa: SubagentSpec) -> Optional[RoleSpec]:
+        """Return the linked RoleSpec for `sa` if `sa.role_id` resolves in `self.roles`, else None."""
+        if not sa.role_id:
+            return None
+        target_id = sa.role_id.strip()
+        for role in self.roles:
+            if role.id == target_id:
+                return role
+        return None
+
+    def effective_role_description(self, sa: SubagentSpec) -> str:
+        """Return `linked.description` when `role_id` resolves in `self.roles`, else `sa.role or ""`."""
+        linked = self.role_for_subagent(sa)
+        if linked is not None:
+            return linked.description
+        return sa.role or ""
 
 
 class CompiledFile(SanitizedBaseModel):

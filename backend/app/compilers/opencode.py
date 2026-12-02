@@ -98,18 +98,20 @@ class OpenCodeAdapter(HarnessAdapter):
         from app.compilers.base import (
             is_tba_architecture,
             load_skill_bundle_files,
-            render_agent_runtime_constraints_markdown,
+            render_subagent_system_prompt_body,
             resolve_effective_skill_slug,
         )
 
         blueprint.normalize_topology_edges()
         for sa in blueprint.subagents:
             model_id = self.resolve_agent_model(sa)
-            sa_desc = json.dumps(f"{sa.name} — {sa.role}")
+            eff_role = blueprint.effective_role_description(sa)
+            sa_desc_text = f"{sa.name} — {eff_role}"
+            sa_desc = json.dumps(sa_desc_text)
             sa_mcp_tools = _build_agent_mcp_tools(sa.mcp_servers)
             sa_mcp_yaml = "".join(f"  {k}: {str(v).lower()}\n" for k, v in sa_mcp_tools.items())
-            sa_skills = blueprint.skills_for_agent(sa.id)
-            sa_constraints_md = render_agent_runtime_constraints_markdown(sa, sa_skills, model_id)
+            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, model_id)
+            sa_prompt_doc = f"# {sa.name} (`{sa.id}`)\n\n{sa_prompt_body}"
             sa_tools_lower = {t.lower() for t in sa.tools}
             subagent_md = (
                 "---\n"
@@ -127,9 +129,7 @@ class OpenCodeAdapter(HarnessAdapter):
                 f"  webfetch: {str(sa.permissions.allow_network).lower()}\n"
                 + (sa_mcp_yaml if sa_mcp_yaml else "  playwright*: false\n")
                 + "---\n\n"
-                f"# {sa.name} (`{sa.id}`)\n\n"
-                f"{sa.system_prompt.strip()}\n"
-                f"{sa_constraints_md}"
+                + sa_prompt_doc
             )
             files.append(
                 CompiledFile(
@@ -142,8 +142,8 @@ class OpenCodeAdapter(HarnessAdapter):
                 "mode": "all",
                 "model": model_id,
                 "max_turns": sa.max_turns,
-                "description": f"{sa.name} — {sa.role}",
-                "prompt": f"# {sa.name} (`{sa.id}`)\n\n{sa.system_prompt.strip()}\n{sa_constraints_md}",
+                "description": sa_desc_text,
+                "prompt": sa_prompt_doc,
                 "tools": {
                     "read": "read" in sa_tools_lower or not sa_tools_lower,
                     "grep": "grep" in sa_tools_lower,

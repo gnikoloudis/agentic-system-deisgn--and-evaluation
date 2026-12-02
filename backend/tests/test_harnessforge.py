@@ -1693,6 +1693,267 @@ def test_same_id_subagent_and_mcp_server_roundtrip_and_compile(client: TestClien
         client.delete(f"/api/blueprints/{bp_id}")
 
 
+def test_role_spec_schema_yaml_roundtrip_and_validation(client: TestClient):
+    """Verify RoleSpec schema, YAML round-trip, API save/get, unique role_id validation, and non-blocking dangling fallback."""
+    from pydantic import ValidationError
+    from app.db.storage import blueprint_to_yaml, yaml_to_blueprint
+    from app.schemas.blueprint import AgentArchitecture
+
+    bp_id = "test-role-spec-roundtrip"
+    yaml_payload = f"""api_version: harnessforge/v1
+kind: AgentArchitecture
+metadata:
+  id: {bp_id}
+  name: Role Spec Roundtrip Test
+  version: 1.0.0
+  description: Testing reusable RoleSpec YAML roundtrip and validation.
+orchestrator:
+  id: root_orchestrator
+  name: Lead Orchestrator
+  role: Root router
+roles:
+  - id: "  architect-role  "
+    name: Software Architect
+    description: Designs system interfaces and modular boundaries.
+    instructions: Always produce a file-by-file blueprint before coding.
+    default_model: reasoning
+    default_tools: [read, grep, glob]
+    default_permissions:
+      allow_shell: false
+      allow_write: false
+      allow_network: false
+      allowed_commands: []
+      blocked_commands: ["rm -rf /"]
+  - id: empty-fields-role
+    name: Minimal Role
+    description: null
+    instructions: null
+subagents:
+  - id: linked_architect
+    name: Linked Architect
+    role_id: "  architect-role  "
+    role: null
+    system_prompt: Inspect the codebase.
+  - id: omitted_role_subagent
+    name: Omitted Role Subagent
+    role_id: "   "
+    system_prompt: Handle custom work.
+  - id: dangling_subagent
+    name: Dangling Role Subagent
+    role_id: missing-role-slug
+    role: Fallback subagent routing text
+    system_prompt: Run fallback steps.
+"""
+    bp = yaml_to_blueprint(yaml_payload)
+    assert [r.id for r in bp.roles] == ["architect-role", "empty-fields-role"]
+    assert bp.roles[1].description == ""
+    assert bp.roles[1].instructions == ""
+    assert bp.roles[0].default_model == "reasoning"
+    assert bp.roles[0].default_tools == ["read", "grep", "glob"]
+    assert bp.roles[0].default_permissions is not None
+    assert bp.roles[0].default_permissions.allow_write is False
+
+    linked_sa, omitted_sa, dangling_sa = bp.subagents
+    assert linked_sa.role_id == "architect-role"
+    assert linked_sa.role == ""
+    assert bp.role_for_subagent(linked_sa) is not None
+    assert bp.effective_role_description(linked_sa) == "Designs system interfaces and modular boundaries."
+
+    assert omitted_sa.role_id is None
+    assert omitted_sa.role == ""
+    assert bp.role_for_subagent(omitted_sa) is None
+    assert bp.effective_role_description(omitted_sa) == ""
+
+    # Dangling role_id must remain non-blocking and fall back to sa.role
+    assert dangling_sa.role_id == "missing-role-slug"
+    assert bp.role_for_subagent(dangling_sa) is None
+    assert bp.effective_role_description(dangling_sa) == "Fallback subagent routing text"
+
+    # roles: null in YAML/dict normalizes cleanly to []
+    bp_null_roles = AgentArchitecture.model_validate(
+        {
+            "metadata": {"id": "null-roles-test", "name": "Null Roles"},
+            "roles": None,
+        }
+    )
+    assert bp_null_roles.roles == []
+
+    # Round-trip through YAML and API save/get
+    dumped_yaml = blueprint_to_yaml(bp)
+    reloaded = yaml_to_blueprint(dumped_yaml)
+    assert reloaded.roles[0].id == "architect-role"
+    assert reloaded.subagents[0].role_id == "architect-role"
+    assert reloaded.subagents[2].role_id == "missing-role-slug"
+
+    try:
+        save_resp = client.post("/api/blueprints", json={"blueprint": bp.model_dump(mode="json")})
+        assert save_resp.status_code == 200
+        get_resp = client.get(f"/api/blueprints/{bp_id}")
+        assert get_resp.status_code == 200
+        fetched = get_resp.json()["blueprint"]
+        assert len(fetched["roles"]) == 2
+        assert fetched["roles"][0]["id"] == "architect-role"
+        assert fetched["subagents"][0]["role_id"] == "architect-role"
+    finally:
+        client.delete(f"/api/blueprints/{bp_id}")
+
+    # Empty and duplicate role.id rejection (model validation + HTTP 400 on /api/blueprints and /api/blueprints/convert-yaml)
+    empty_dict = bp.model_dump(mode="json")
+    empty_dict["roles"].append({"id": "   ", "name": "Blank ID Role"})
+    with pytest.raises(ValidationError, match="non-empty"):
+        AgentArchitecture.model_validate(empty_dict)
+
+    dup_dict = bp.model_dump(mode="json")
+    dup_dict["roles"].append({"id": "architect-role", "name": "Duplicate Architect"})
+    with pytest.raises(ValidationError, match="Duplicate role id"):
+        AgentArchitecture.model_validate(dup_dict)
+
+    dup_yaml = yaml_payload.replace("id: empty-fields-role", "id: architect-role")
+    save_dup_resp = client.post("/api/blueprints", json={"raw_yaml": dup_yaml})
+    assert save_dup_resp.status_code == 400
+    convert_dup_resp = client.post("/api/blueprints/convert-yaml", json={"raw_yaml": dup_yaml})
+    assert convert_dup_resp.status_code == 400
+
+
+def test_roles_compile_across_all_harnesses_and_fallback():
+    """Verify effective_role_description and ## Role Definition compile cleanly across all 3 harnesses with fallback."""
+    from app.schemas.blueprint import AgentArchitecture, BlueprintMetadata, RoleSpec, SubagentSpec
+
+    bp = AgentArchitecture(
+        metadata=BlueprintMetadata(id="test-roles-compile", name="Roles Compile Test"),
+        roles=[
+            RoleSpec(
+                id="sec-auditor",
+                name="Security Auditor",
+                description="Audits auth | permissions\nand OWASP gaps.",
+                instructions="Inspect token verification and privilege boundaries carefully.",
+            )
+        ],
+        subagents=[
+            SubagentSpec(
+                id="linked_agent",
+                name="Linked Agent",
+                role_id="sec-auditor",
+                role="Stale inline text that should not appear when linked",
+                system_prompt="Audit the repository.",
+            ),
+            SubagentSpec(
+                id="dangling_agent",
+                name="Dangling Agent",
+                role_id="nonexistent-role",
+                role="Fallback role for dangling link",
+                system_prompt="Verify fallback behavior.",
+            ),
+            SubagentSpec(
+                id="unlinked_agent",
+                name="Unlinked Agent",
+                role_id=None,
+                role="Custom unlinked specialist",
+                system_prompt="Execute custom tasks.",
+            ),
+        ],
+    )
+
+    expected_normalized_linked = "Audits auth \\| permissions and OWASP gaps."
+    expected_single_line_linked = "Audits auth | permissions and OWASP gaps."
+
+    for harness in ("claude_code", "antigravity", "opencode"):
+        compiled = compile_architecture(bp, harness=harness, run_id="roles-compile-test")  # type: ignore[arg-type]
+        files_map = {f.relative_path: f.content for f in compiled.files}
+
+        if harness == "claude_code":
+            root_md = files_map["CLAUDE.md"]
+            linked_doc = files_map[".claude/agents/linked_agent.md"]
+            dangling_doc = files_map[".claude/agents/dangling_agent.md"]
+            unlinked_doc = files_map[".claude/agents/unlinked_agent.md"]
+            assert f"description: {expected_single_line_linked}\n" in linked_doc
+            assert "description: Fallback role for dangling link\n" in dangling_doc
+            assert "description: Custom unlinked specialist\n" in unlinked_doc
+        elif harness == "antigravity":
+            root_md = files_map["GEMINI.md"]
+            plugin_p = f".agents/plugins/{bp.metadata.id}"
+            linked_doc = files_map[f"{plugin_p}/agents/linked_agent.md"]
+            dangling_doc = files_map[f"{plugin_p}/agents/dangling_agent.md"]
+            unlinked_doc = files_map[f"{plugin_p}/agents/unlinked_agent.md"]
+            # define_subagent parameters in GEMINI.md
+            assert f'- `Description`: {json.dumps("Audits auth | permissions\nand OWASP gaps.")}' in root_md
+            assert f'- `Description`: {json.dumps("Fallback role for dangling link")}' in root_md
+            assert "## Role Definition" in root_md
+            assert "Inspect token verification and privilege boundaries carefully." in root_md
+            assert json.dumps("Linked Agent — Audits auth | permissions\nand OWASP gaps.") in linked_doc
+            assert json.dumps("Dangling Agent — Fallback role for dangling link") in dangling_doc
+        else:
+            root_md = files_map["AGENTS.md"]
+            linked_doc = files_map[".opencode/agent/linked_agent.md"]
+            dangling_doc = files_map[".opencode/agent/dangling_agent.md"]
+            unlinked_doc = files_map[".opencode/agent/unlinked_agent.md"]
+            oc_json = json.loads(files_map["opencode.json"])
+            assert oc_json["agent"]["linked_agent"]["description"] == "Linked Agent — Audits auth | permissions\nand OWASP gaps."
+            assert oc_json["agent"]["dangling_agent"]["description"] == "Dangling Agent — Fallback role for dangling link"
+            assert oc_json["agent"]["unlinked_agent"]["description"] == "Unlinked Agent — Custom unlinked specialist"
+            assert "## Role Definition" in oc_json["agent"]["linked_agent"]["prompt"]
+            assert "## Role Definition" not in oc_json["agent"]["dangling_agent"]["prompt"]
+            assert "## Role Definition" not in oc_json["agent"]["unlinked_agent"]["prompt"]
+
+        # Routing contract table uses normalized single-line effective_role_description with escaped pipes
+        assert expected_normalized_linked in root_md
+        assert "Fallback role for dangling link" in root_md
+        assert "Custom unlinked specialist" in root_md
+        assert "Stale inline text that should not appear when linked" not in root_md
+
+        # Linked subagent gets ## Role Definition + linked role in runtime constraints; others do not
+        assert "## Role Definition" in linked_doc
+        assert "- **Role**: Security Auditor (`sec-auditor`)" in linked_doc
+        assert "Inspect token verification and privilege boundaries carefully." in linked_doc
+        assert "**Role**: Audits auth | permissions" in linked_doc
+        assert "Stale inline text" not in linked_doc
+
+        assert "## Role Definition" not in dangling_doc
+        assert "**Role**: Fallback role for dangling link" in dangling_doc
+
+        assert "## Role Definition" not in unlinked_doc
+        assert "**Role**: Custom unlinked specialist" in unlinked_doc
+
+
+def test_trajectory_node_role_uses_effective_role_description():
+    """Verify trajectory NodeMetricsBreakdown.node_role uses linked RoleSpec.description and falls back for dangling role_id."""
+    from app.evaluator.trajectory import analyze_trajectory_and_topology
+    from app.schemas.blueprint import AgentArchitecture, BlueprintMetadata, RoleSpec, SubagentSpec
+
+    bp = AgentArchitecture(
+        metadata=BlueprintMetadata(id="test-traj-roles", name="Trajectory Role Test"),
+        roles=[
+            RoleSpec(
+                id="qa-role",
+                name="QA Verifier",
+                description="Runs pytest and inspects git diff for regressions.",
+                instructions="Always report VERDICT: PASS or VERDICT: FAIL.",
+            )
+        ],
+        subagents=[
+            SubagentSpec(
+                id="verifier_linked",
+                name="Linked Verifier",
+                role_id="qa-role",
+                role="Old stale role text",
+                system_prompt="Verify changes.",
+            ),
+            SubagentSpec(
+                id="coder_dangling",
+                name="Dangling Coder",
+                role_id="missing-coder-role",
+                role="Implements changes with unit tests.",
+                system_prompt="Write code.",
+            ),
+        ],
+    )
+
+    metrics = analyze_trajectory_and_topology(bp, events=[])
+    by_id = {n.node_id: n for n in metrics.per_node_breakdown}
+    assert by_id["verifier_linked"].node_role == "Runs pytest and inspects git diff for regressions."
+    assert by_id["coder_dangling"].node_role == "Implements changes with unit tests."
+
+
 
 
 

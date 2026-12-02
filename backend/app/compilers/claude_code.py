@@ -69,7 +69,8 @@ class ClaudeCodeAdapter(HarnessAdapter):
         # 2. Subagents -> .claude/agents/<id>.md
         from app.compilers.base import (
             load_skill_bundle_files,
-            render_agent_runtime_constraints_markdown,
+            normalize_single_line,
+            render_subagent_system_prompt_body,
             resolve_effective_skill_slug,
         )
 
@@ -82,19 +83,18 @@ class ClaudeCodeAdapter(HarnessAdapter):
                     sa_tools.append(mcp_tool_glob)
             tools_str = ", ".join(sa_tools)
             model_id = self.resolve_agent_model(sa)
-            sa_skills = blueprint.skills_for_agent(sa.id)
-            sa_constraints_md = render_agent_runtime_constraints_markdown(sa, sa_skills, model_id)
+            sa_role_desc = normalize_single_line(blueprint.effective_role_description(sa))
+            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, model_id)
             subagent_md = (
                 "---\n"
                 f"name: {sa.id}\n"
-                f"description: {sa.role}\n"
+                f"description: {sa_role_desc}\n"
                 f"tools: {tools_str}\n"
                 f"model: {model_id}\n"
                 f"max_turns: {sa.max_turns}\n"
                 "---\n\n"
                 f"# {sa.name} (`{sa.id}`)\n\n"
-                f"{sa.system_prompt.strip()}\n"
-                f"{sa_constraints_md}"
+                f"{sa_prompt_body}"
             )
             files.append(
                 CompiledFile(

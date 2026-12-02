@@ -18,6 +18,7 @@ from app.schemas.blueprint import (
     HarnessType,
     MCPServerSpec,
     OrchestratorSpec,
+    RoleSpec,
     SkillSpec,
     SubagentSpec,
 )
@@ -525,14 +526,42 @@ def is_tba_architecture(bp: AgentArchitecture) -> bool:
     return len(tba_agent_ids & subagent_ids) >= 2
 
 
+def normalize_single_line(text: str, escape_pipes: bool = False) -> str:
+    """Collapse multiline text into a single normalized line, optionally escaping markdown table pipes."""
+    collapsed = " ".join((text or "").splitlines()).strip()
+    if escape_pipes:
+        collapsed = collapsed.replace("|", "\\|")
+    return collapsed
+
+
+def render_role_definition_markdown(role: Optional[RoleSpec]) -> str:
+    """Render a linked RoleSpec as a markdown `## Role Definition` section."""
+    if role is None:
+        return ""
+    lines: List[str] = [
+        "## Role Definition",
+        f"- **Role**: {role.name} (`{role.id}`)",
+    ]
+    desc = (role.description or "").strip()
+    if desc:
+        lines.append(f"- **Description**: {desc}")
+    instructions = (role.instructions or "").strip()
+    if instructions:
+        lines.append("")
+        lines.append(instructions)
+    return "\n".join(lines) + "\n"
+
+
 def render_agent_runtime_constraints_markdown(
     agent_spec: Union[OrchestratorSpec, SubagentSpec],
     assigned_skills: List[SkillSpec],
     resolved_model: str,
+    role_description: Optional[str] = None,
 ) -> str:
     """Render complete canvas-configured runtime constraints (tools, permissions, commands, skills, MCP) for an agent."""
+    effective_role = role_description if role_description is not None else agent_spec.role
     lines: List[str] = ["", "## Agent Runtime Specification"]
-    lines.append(f"- **Agent ID**: `{agent_spec.id}` | **Role**: {agent_spec.role}")
+    lines.append(f"- **Agent ID**: `{agent_spec.id}` | **Role**: {effective_role}")
     lines.append(f"- **Model**: `{resolved_model}` (Tier: `{agent_spec.model}`)")
     if isinstance(agent_spec, SubagentSpec):
         lines.append(f"- **Max Turns**: `{agent_spec.max_turns}`")
@@ -574,6 +603,35 @@ def render_agent_runtime_constraints_markdown(
         )
 
     return "\n".join(lines) + "\n"
+
+
+def render_subagent_system_prompt_body(
+    blueprint: AgentArchitecture,
+    sa: SubagentSpec,
+    resolved_model: str,
+) -> str:
+    """Combine subagent system prompt, optional linked Role definition, and runtime constraints."""
+    linked_role = blueprint.role_for_subagent(sa)
+    eff_role = blueprint.effective_role_description(sa)
+    sa_skills = blueprint.skills_for_agent(sa.id)
+
+    sections: List[str] = []
+    sys_prompt = (sa.system_prompt or "").strip()
+    if sys_prompt:
+        sections.append(sys_prompt)
+    role_md = render_role_definition_markdown(linked_role).strip()
+    if role_md:
+        sections.append(role_md)
+    constraints_md = render_agent_runtime_constraints_markdown(
+        sa,
+        sa_skills,
+        resolved_model,
+        role_description=eff_role,
+    ).strip()
+    if constraints_md:
+        sections.append(constraints_md)
+
+    return "\n\n".join(sections) + "\n" if sections else ""
 
 
 class HarnessAdapter(ABC):
@@ -647,8 +705,12 @@ class HarnessAdapter(ABC):
                     ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in sa_skills) if sa_skills else "None"
                 )
                 mcp_str = ", ".join(f"`{m}`" for m in sa.mcp_servers) if sa.mcp_servers else "None"
+                sa_role_cell = normalize_single_line(
+                    bp.effective_role_description(sa),
+                    escape_pipes=True,
+                )
                 lines.append(
-                    f"| `{sa.id}` | {sa.name} | {sa.role} | `{self.resolve_agent_model(sa)}` "
+                    f"| `{sa.id}` | {sa.name} | {sa_role_cell} | `{self.resolve_agent_model(sa)}` "
                     f"| {sa_tools_str} | {sa_skills_str} | {mcp_str} | `{sa.max_turns}` "
                     f"| `{sa.permissions.allow_write}` | `{sa.permissions.allow_shell}` |"
                 )

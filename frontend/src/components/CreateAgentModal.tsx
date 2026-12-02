@@ -6,11 +6,11 @@ import type {
   HarnessType,
   MCPCatalogItem,
   MCPServerSpec,
+  RoleSpec,
   SubagentSpec,
 } from "../types";
 import { parseMcpServersPayload } from "../utils/mcpJson";
-
-const AVAILABLE_TOOLS = ["read", "write", "edit", "grep", "glob", "bash", "subagent"] as const;
+import { AVAILABLE_AGENT_TOOLS } from "../utils/roles";
 
 interface Props {
   isOpen: boolean;
@@ -45,6 +45,7 @@ export const CreateAgentModal: React.FC<Props> = ({
   const [name, setName] = useState<string>("");
   const [agentId, setAgentId] = useState<string>("");
   const [idTouched, setIdTouched] = useState<boolean>(false);
+  const [selectedRoleId, setSelectedRoleId] = useState<string>("");
   const [role, setRole] = useState<string>(
     "Executes specialized tasks with dedicated MCP tool integrations."
   );
@@ -85,6 +86,7 @@ export const CreateAgentModal: React.FC<Props> = ({
     setName(defaultName);
     setAgentId(`specialist_${nextIdx}`);
     setIdTouched(false);
+    setSelectedRoleId("");
     setRole("Executes specialized tasks with dedicated MCP tool integrations.");
     setModel("coding");
     setMaxTurns(15);
@@ -111,6 +113,32 @@ export const CreateAgentModal: React.FC<Props> = ({
     setAutoReplacePlaceholder(false);
     setErrorMsg(null);
   }, [isOpen, blueprint.subagents.length]);
+
+  const blueprintRoles: RoleSpec[] = blueprint.roles || [];
+  const selectedRole = useMemo(
+    () => blueprintRoles.find((r) => r.id === selectedRoleId) || null,
+    [blueprintRoles, selectedRoleId]
+  );
+
+  const handleRolePickerChange = (nextRoleId: string) => {
+    setSelectedRoleId(nextRoleId);
+    const matched = blueprintRoles.find((r) => r.id === nextRoleId);
+    if (!matched) return;
+    if (matched.default_model && matched.default_model.trim()) {
+      setModel(matched.default_model.trim());
+    }
+    if (
+      matched.default_tools !== null &&
+      matched.default_tools !== undefined
+    ) {
+      setTools([...matched.default_tools]);
+    }
+    if (matched.default_permissions) {
+      setAllowWrite(Boolean(matched.default_permissions.allow_write));
+      setAllowShell(Boolean(matched.default_permissions.allow_shell));
+      setAllowNetwork(Boolean(matched.default_permissions.allow_network));
+    }
+  };
 
   const filteredCatalog = useMemo(() => {
     const q = catalogFilter.trim().toLowerCase();
@@ -292,7 +320,10 @@ export const CreateAgentModal: React.FC<Props> = ({
     const newSubagent: SubagentSpec = {
       id: cleanId,
       name: cleanName,
-      role: role.trim() || `Handles ${cleanName} responsibilities`,
+      role_id: selectedRole ? selectedRole.id : null,
+      role: selectedRole
+        ? ""
+        : role.trim() || `Handles ${cleanName} responsibilities`,
       model,
       system_prompt:
         systemPrompt.trim() ||
@@ -303,8 +334,12 @@ export const CreateAgentModal: React.FC<Props> = ({
         allow_write: allowWrite,
         allow_shell: allowShell,
         allow_network: allowNetwork,
-        allowed_commands: [],
-        blocked_commands: ["rm -rf /"],
+        allowed_commands: selectedRole?.default_permissions
+          ? [...(selectedRole.default_permissions.allowed_commands || [])]
+          : [],
+        blocked_commands: selectedRole?.default_permissions
+          ? [...(selectedRole.default_permissions.blocked_commands || ["rm -rf /"])]
+          : ["rm -rf /"],
       },
       max_turns: Math.max(1, Number(maxTurns) || 15),
     };
@@ -377,14 +412,56 @@ export const CreateAgentModal: React.FC<Props> = ({
             </div>
 
             <div>
-              <label className="block text-slate-400 mb-1">Role / Specialty</label>
-              <input
-                value={role}
-                onChange={(e) => setRole(e.target.value)}
-                placeholder="Executes TED queries via ted-executor MCP"
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5"
-              />
+              <label className="block text-slate-400 mb-1">
+                Reusable Role (Optional)
+              </label>
+              <select
+                value={selectedRoleId}
+                onChange={(e) => handleRolePickerChange(e.target.value)}
+                className="w-full bg-slate-950 border border-teal-800/60 rounded-lg px-2.5 py-1.5 text-[11px] text-teal-200 focus:outline-none focus:border-teal-500"
+              >
+                <option value="">Custom (Unlinked free-text role)</option>
+                {blueprintRoles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} ({r.id})
+                  </option>
+                ))}
+              </select>
             </div>
+
+            {selectedRole ? (
+              <div className="p-2.5 rounded-lg bg-teal-950/35 border border-teal-700/50 space-y-1">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="font-bold uppercase tracking-wider text-teal-300">
+                    Linked Role Preview
+                  </span>
+                  <span className="font-mono text-teal-200">
+                    {selectedRole.id}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-200">
+                  {selectedRole.description?.trim() ? (
+                    selectedRole.description
+                  ) : (
+                    <span className="text-slate-400 italic">
+                      No routing description configured on this Role.
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-slate-400 mb-1">
+                  Role / Specialty
+                </label>
+                <input
+                  value={role}
+                  onChange={(e) => setRole(e.target.value)}
+                  placeholder="Executes TED queries via ted-executor MCP"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5"
+                />
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <div>
@@ -425,7 +502,7 @@ export const CreateAgentModal: React.FC<Props> = ({
             <div>
               <label className="block text-slate-400 mb-1">Allowed Tools</label>
               <div className="flex flex-wrap gap-1.5">
-                {AVAILABLE_TOOLS.map((t) => {
+                {AVAILABLE_AGENT_TOOLS.map((t) => {
                   const active = tools.includes(t);
                   return (
                     <button

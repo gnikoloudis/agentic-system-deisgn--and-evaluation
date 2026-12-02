@@ -14,16 +14,19 @@ import {
   Position,
 } from "@xyflow/react";
 import {
+  AlertTriangle,
   Bot,
   Cpu,
   Globe,
   ShieldAlert,
   Sparkles,
+  UserCheck,
   Wrench,
   Lock,
   Terminal,
 } from "lucide-react";
 import type { AgentArchitecture, HarnessModelsConfig, HarnessType } from "../types";
+import { getEffectiveRoleDescription, getRoleForSubagent } from "../utils/roles";
 
 export type CanvasNodeKind = "orchestrator" | "subagent" | "skill" | "hook" | "mcp";
 
@@ -53,6 +56,9 @@ interface CustomNodeData extends Record<string, unknown> {
   label: string;
   nodeType: CanvasNodeKind;
   subtitle: string;
+  roleId?: string | null;
+  roleName?: string | null;
+  roleMissing?: boolean;
   model?: string;
   resolvedModel?: string;
   allowWrite?: boolean;
@@ -139,6 +145,34 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
             {data.resolvedModel && data.resolvedModel !== data.model
               ? `${data.model} → ${data.resolvedModel}`
               : data.resolvedModel || data.model}
+          </span>
+        </div>
+      )}
+
+      {data.nodeType === "subagent" && data.roleId && (
+        <div className="mb-1.5 flex items-center gap-1 flex-wrap">
+          <span
+            className={`inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border truncate max-w-full ${
+              data.roleMissing
+                ? "bg-amber-950/90 text-amber-200 border-amber-500/70"
+                : "bg-teal-950/90 text-teal-200 border-teal-600/70"
+            }`}
+            title={
+              data.roleMissing
+                ? `Unresolved role_id '${data.roleId}'`
+                : `Linked Role: ${data.roleName || data.roleId} (${data.roleId})`
+            }
+          >
+            {data.roleMissing ? (
+              <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+            ) : (
+              <UserCheck className="w-2.5 h-2.5 shrink-0" />
+            )}
+            {data.roleMissing
+              ? `Role missing: ${data.roleId}`
+              : data.roleName
+                ? `${data.roleName} (${data.roleId})`
+                : data.roleId}
           </span>
         </div>
       )}
@@ -369,6 +403,9 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       const saCanvasKey = makeCanvasNodeKey("subagent", sa.id);
       const pos = getNodePosition("subagent", sa.id, { x: 100 + idx * 290, y: 230 });
       agentPositions.set(sa.id, pos);
+      const linkedRole = getRoleForSubagent(blueprint, sa);
+      const roleId = sa.role_id?.trim() || null;
+      const roleMissing = Boolean(roleId) && !linkedRole;
       flowNodes.push({
         id: saCanvasKey,
         type: "architectureNode",
@@ -376,7 +413,10 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         data: {
           label: `${sa.name} (${sa.id})`,
           nodeType: "subagent",
-          subtitle: sa.role,
+          subtitle: getEffectiveRoleDescription(blueprint, sa),
+          roleId,
+          roleName: linkedRole?.name || null,
+          roleMissing,
           model: sa.model,
           resolvedModel: resolveNodeModel(sa.model, sa.harness_models),
           allowWrite: sa.permissions.allow_write,

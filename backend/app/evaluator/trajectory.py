@@ -17,7 +17,7 @@ def analyze_trajectory_and_topology(
         blueprint.orchestrator.id: (blueprint.orchestrator.name, blueprint.orchestrator.role),
     }
     for sa in blueprint.subagents:
-        nodes_meta[sa.id] = (sa.name, sa.role)
+        nodes_meta[sa.id] = (sa.name, blueprint.effective_role_description(sa))
 
     node_stats: Dict[str, NodeMetricsBreakdown] = {
         node_id: NodeMetricsBreakdown(

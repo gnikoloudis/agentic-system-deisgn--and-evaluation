@@ -29,9 +29,20 @@ export interface OrchestratorSpec {
   budgets: ExecutionBudgets;
 }
 
+export interface RoleSpec {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  default_model?: string | null;
+  default_tools?: string[] | null;
+  default_permissions?: AgentPermissions | null;
+}
+
 export interface SubagentSpec {
   id: string;
   name: string;
+  role_id?: string | null;
   role: string;
   model: string;
   harness_models?: Record<string, string>;
@@ -144,6 +155,7 @@ export interface AgentArchitecture {
   };
   orchestrator: OrchestratorSpec;
   subagents: SubagentSpec[];
+  roles?: RoleSpec[];
   skills: SkillSpec[];
   commands?: CommandSpec[];
   hooks: HookSpec[];

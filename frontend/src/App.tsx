@@ -26,6 +26,7 @@ import {
   Terminal,
   Trash2,
   Unlock,
+  UserCheck,
   Wand2,
   XCircle,
 } from "lucide-react";
@@ -36,7 +37,10 @@ import {
   parseCanvasNodeKey,
 } from "./components/ArchitectureCanvas";
 import { AgentMcpConfigPanel } from "./components/AgentMcpConfigPanel";
+import { AgentRoleConfigPanel } from "./components/AgentRoleConfigPanel";
 import { CreateAgentModal } from "./components/CreateAgentModal";
+import { RolesManagerPanel } from "./components/RolesManagerPanel";
+import { AVAILABLE_AGENT_TOOLS } from "./utils/roles";
 import {
   type ParsedMcpServerSpec,
   formatMcpServersJson,
@@ -61,8 +65,6 @@ import type {
 } from "./types";
 
 type ActiveTab = "studio" | "tasks" | "runner" | "evaluation" | "compare" | "advisor";
-
-const AVAILABLE_AGENT_TOOLS = ["read", "write", "edit", "grep", "glob", "bash", "subagent"] as const;
 
 const HARNESS_LABELS: Record<HarnessType, { name: string; badge: string }> = {
   claude_code: { name: "Claude Code", badge: "CLAUDE.md + .claude/agents" },
@@ -90,7 +92,7 @@ export default function App() {
   const [mcpCatalog, setMcpCatalog] = useState<MCPCatalogItem[]>([]);
   const [showCreateAgentModal, setShowCreateAgentModal] = useState<boolean>(false);
   const [studioRightPanel, setStudioRightPanel] = useState<
-    "inspector" | "commands" | "yaml" | "compiled" | "models"
+    "inspector" | "roles" | "commands" | "yaml" | "compiled" | "models"
   >("inspector");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -758,6 +760,7 @@ export default function App() {
     const newSubagent: SubagentSpec = {
       id: newId,
       name: `Specialist Agent ${nextIdx}`,
+      role_id: null,
       role: "Handles specialized subtask delegated by the orchestrator",
       model: "coding",
       system_prompt: `You are ${newId}. Execute your delegated responsibility cleanly and return a concise summary.`,
@@ -2343,11 +2346,12 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right Panel: Node Inspector / Commands / Harness Models / YAML / Compiled Files */}
-            <aside className="w-[480px] border-l border-slate-800 bg-slate-900/70 flex flex-col shrink-0">
+            {/* Right Panel: Node Inspector / Roles / Commands / Harness Models / YAML / Compiled Files */}
+            <aside className="w-[500px] border-l border-slate-800 bg-slate-900/70 flex flex-col shrink-0">
               <div className="flex border-b border-slate-800 bg-slate-950/60">
                 {[
                   { id: "inspector", label: "Inspector", icon: Bot },
+                  { id: "roles", label: `Roles (${(selectedBlueprint.roles || []).length})`, icon: UserCheck },
                   { id: "commands", label: `Commands (${(selectedBlueprint.commands || []).length})`, icon: Sparkles },
                   { id: "models", label: "Models", icon: Cpu },
                   { id: "yaml", label: "YAML", icon: Code2 },
@@ -2364,12 +2368,12 @@ export default function App() {
                           flushPendingBlueprintSave().catch(() => {});
                         }
                       }}
-                      className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium border-b-2 transition-all cursor-pointer ${studioRightPanel === p.id
+                      className={`flex-auto flex items-center justify-center gap-1 px-1.5 py-2.5 text-[11px] font-medium whitespace-nowrap border-b-2 transition-all cursor-pointer ${studioRightPanel === p.id
                         ? "border-indigo-500 text-white bg-slate-900"
                         : "border-transparent text-slate-400 hover:text-slate-200"
                         }`}
                     >
-                      <Icon className="w-3.5 h-3.5" />
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
                       {p.label}
                     </button>
                   );
@@ -2423,6 +2427,22 @@ export default function App() {
                               orchestrator: { ...selectedBlueprint.orchestrator, name: e.target.value },
                             })
                           }
+                          className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">
+                          Orchestrator Role Summary
+                        </label>
+                        <input
+                          value={selectedBlueprint.orchestrator.role}
+                          onChange={(e) =>
+                            handleCanvasBlueprintChange({
+                              ...selectedBlueprint,
+                              orchestrator: { ...selectedBlueprint.orchestrator, role: e.target.value },
+                            })
+                          }
+                          placeholder="Root coordinator and task router"
                           className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5"
                         />
                       </div>
@@ -2759,23 +2779,15 @@ export default function App() {
                           className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5"
                         />
                       </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">
-                          Role Description (Used by Orchestrator Router)
-                        </label>
-                        <input
-                          value={selectedSubagent.role}
-                          onChange={(e) =>
-                            handleCanvasBlueprintChange({
-                              ...selectedBlueprint,
-                              subagents: selectedBlueprint.subagents.map((s) =>
-                                s.id === selectedSubagent.id ? { ...s, role: e.target.value } : s
-                              ),
-                            })
-                          }
-                          className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5"
-                        />
-                      </div>
+                      <AgentRoleConfigPanel
+                        blueprint={selectedBlueprint}
+                        subagent={selectedSubagent}
+                        targetHarness={runHarness}
+                        harnessModels={harnessModels}
+                        onUpdateBlueprint={handleCanvasBlueprintChange}
+                        onOpenRolesTab={() => setStudioRightPanel("roles")}
+                        onNotify={notify}
+                      />
                       <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="block text-slate-400 mb-1">
@@ -4037,6 +4049,22 @@ export default function App() {
                     );
                   })()}
                 </div>
+              )}
+
+              {/* Panel 1.15: Reusable Subagent Roles Manager */}
+              {studioRightPanel === "roles" && (
+                <RolesManagerPanel
+                  blueprint={selectedBlueprint}
+                  targetHarness={runHarness}
+                  harnessModels={harnessModels}
+                  onUpdateBlueprint={handleCanvasBlueprintChange}
+                  onSelectSubagent={(subagentId) => {
+                    setFocusedAgentMcpId(null);
+                    setSelectedNodeId(makeCanvasNodeKey("subagent", subagentId));
+                    setStudioRightPanel("inspector");
+                  }}
+                  onNotify={notify}
+                />
               )}
 
               {/* Panel 1.25: Custom & Executable Slash Commands Manager */}
