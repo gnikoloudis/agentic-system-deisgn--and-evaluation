@@ -25,6 +25,7 @@ export interface OrchestratorSpec {
   system_prompt: string;
   tools: string[];
   mcp_servers?: string[];
+  embedded_mcp_servers?: MCPServerSpec[];
   permissions: AgentPermissions;
   budgets: ExecutionBudgets;
 }
@@ -49,6 +50,7 @@ export interface SubagentSpec {
   system_prompt: string;
   tools: string[];
   mcp_servers?: string[];
+  embedded_mcp_servers?: MCPServerSpec[];
   permissions: AgentPermissions;
   max_turns: number;
 }

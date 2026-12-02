@@ -1954,6 +1954,460 @@ def test_trajectory_node_role_uses_effective_role_description():
     assert by_id["coder_dangling"].node_role == "Implements changes with unit tests."
 
 
+def test_embedded_vs_independent_mcp_schema_and_yaml_roundtrip(client: TestClient):
+    """Verify embedded_mcp_servers schema validation, None coercion, inline shorthands without hoisting,
+    per-agent deduplication, cross-agent/independent same-ID allowance, and YAML/API round-trip."""
+    from pydantic import ValidationError
+    from app.db.storage import blueprint_to_yaml, yaml_to_blueprint
+    from app.schemas.blueprint import (
+        AgentArchitecture,
+        BlueprintMetadata,
+        MCPServerSpec,
+        OrchestratorSpec,
+        SubagentSpec,
+    )
+
+    # 1. None coercion on OrchestratorSpec & SubagentSpec directly and via AgentArchitecture
+    orch_none = OrchestratorSpec(mcp_servers=None, embedded_mcp_servers=None)  # type: ignore[arg-type]
+    sa_none = SubagentSpec(
+        id="sa_none",
+        name="None SA",
+        system_prompt="Work.",
+        mcp_servers=None,  # type: ignore[arg-type]
+        embedded_mcp_servers=None,  # type: ignore[arg-type]
+    )
+    assert orch_none.mcp_servers == []
+    assert orch_none.embedded_mcp_servers == []
+    assert sa_none.mcp_servers == []
+    assert sa_none.embedded_mcp_servers == []
+
+    # 2. Inline dict shorthands inside embedded_mcp_servers stay private (NEVER hoisted to bp.mcp_servers),
+    #    deduplicate per-agent (first wins), strip IDs, allow cross-agent & independent same IDs,
+    #    while legacy inline dicts in agent.mcp_servers STILL hoist to top-level bp.mcp_servers.
+    bp_id = "test-embedded-mcp-roundtrip"
+    raw_payload = {
+        "metadata": {
+            "id": bp_id,
+            "name": "Embedded vs Independent MCP Schema Test",
+        },
+        "mcp_servers": [
+            {
+                "id": "sqlite",
+                "description": "Shared top-level SQLite",
+                "transport": "stdio",
+                "command": "uvx",
+                "args": ["mcp-server-sqlite", "--db-path", "shared.db"],
+            }
+        ],
+        "orchestrator": {
+            "id": "root_orchestrator",
+            "mcp_servers": [
+                "sqlite",
+                {
+                    "id": "hoisted-orch-mcp",
+                    "command": "python",
+                    "args": ["hoisted.py"],
+                },
+            ],
+            "embedded_mcp_servers": [
+                {
+                    "id": "  sqlite  ",
+                    "description": "Orchestrator private SQLite (first wins)",
+                    "command": "python",
+                    "args": ["orch_sqlite.py"],
+                    "cwd": "D:\\Projects\\OrchPrivate",
+                },
+                {
+                    "mcpServers": {
+                        "sqlite": {
+                            "command": "npx",
+                            "args": ["duplicate-should-be-dropped"],
+                        },
+                        "orch-private-sse": {
+                            "url": "https://orch.internal/sse",
+                            "headers": {"X-Scope": "orch"},
+                        },
+                    }
+                },
+            ],
+        },
+        "subagents": [
+            {
+                "id": "planner",
+                "name": "Planner",
+                "role": "Plans architecture",
+                "system_prompt": "Plan.",
+                "mcp_servers": None,
+                "embedded_mcp_servers": [
+                    {
+                        "sqlite": {
+                            "command": "python",
+                            "args": ["planner_sqlite.py"],
+                        }
+                    }
+                ],
+            },
+            {
+                "id": "coder",
+                "name": "Coder",
+                "role": "Writes code",
+                "system_prompt": "Code.",
+                "mcp_servers": ["sqlite"],
+                "embedded_mcp_servers": [
+                    {
+                        "id": "sqlite",
+                        "transport": "stdio",
+                        "command": None,
+                        "args": [],
+                    }
+                ],
+            },
+            {
+                "id": "null_emb",
+                "name": "Null Embedded",
+                "role": "Has explicit null embedded list",
+                "system_prompt": "Null check.",
+                "embedded_mcp_servers": None,
+            },
+        ],
+    }
+
+    bp = AgentArchitecture.model_validate(raw_payload)
+
+    # Legacy inline hoist still worked for orchestrator.mcp_servers without hoisting embedded MCPs
+    top_by_id = {m.id: m for m in bp.mcp_servers}
+    assert set(top_by_id.keys()) == {"sqlite", "hoisted-orch-mcp"}
+    assert "orch-private-sse" not in top_by_id
+    assert top_by_id["sqlite"].args == ["mcp-server-sqlite", "--db-path", "shared.db"]
+
+    assert bp.orchestrator.mcp_servers == ["sqlite", "hoisted-orch-mcp"]
+    assert [m.id for m in bp.orchestrator.embedded_mcp_servers] == ["sqlite", "orch-private-sse"]
+    assert bp.orchestrator.embedded_mcp_servers[0].args == ["orch_sqlite.py"]
+    assert bp.orchestrator.embedded_mcp_servers[0].cwd == "D:\\Projects\\OrchPrivate"
+    assert bp.orchestrator.embedded_mcp_servers[1].transport == "sse"
+    assert bp.orchestrator.embedded_mcp_servers[1].headers == {"X-Scope": "orch"}
+
+    assert bp.subagents[0].mcp_servers == []
+    assert [m.id for m in bp.subagents[0].embedded_mcp_servers] == ["sqlite"]
+    assert bp.subagents[0].embedded_mcp_servers[0].args == ["planner_sqlite.py"]
+    assert [m.id for m in bp.subagents[1].embedded_mcp_servers] == ["sqlite"]
+    assert bp.subagents[1].embedded_mcp_servers[0].command is None
+    assert bp.subagents[2].embedded_mcp_servers == []
+
+    # 3. Direct per-agent validator strips IDs, deduplicates first-wins, and rejects blank IDs
+    sa_dedup = SubagentSpec(
+        id="dedup_sa",
+        name="Dedup SA",
+        system_prompt="Test.",
+        embedded_mcp_servers=[
+            MCPServerSpec(id="  priv-a  ", command="python", args=["first.py"]),
+            MCPServerSpec(id="priv-a", command="python", args=["second.py"]),
+        ],
+    )
+    assert [m.id for m in sa_dedup.embedded_mcp_servers] == ["priv-a"]
+    assert sa_dedup.embedded_mcp_servers[0].args == ["first.py"]
+
+    with pytest.raises(ValidationError, match="non-empty"):
+        OrchestratorSpec(embedded_mcp_servers=[MCPServerSpec(id="   ", command="python")])
+
+    with pytest.raises(ValidationError, match="non-empty"):
+        AgentArchitecture.model_validate(
+            {
+                "metadata": {"id": "bad-emb-id", "name": "Bad"},
+                "subagents": [
+                    {
+                        "id": "worker",
+                        "name": "Worker",
+                        "system_prompt": "Do work.",
+                        "embedded_mcp_servers": [{"id": "   ", "command": "python"}],
+                    }
+                ],
+            }
+        )
+
+    # 4. YAML & API round-trip preserves embedded_mcp_servers and command=None
+    yaml_str = blueprint_to_yaml(bp)
+    reloaded = yaml_to_blueprint(yaml_str)
+    assert [m.id for m in reloaded.orchestrator.embedded_mcp_servers] == ["sqlite", "orch-private-sse"]
+    assert reloaded.orchestrator.embedded_mcp_servers[0].cwd == "D:\\Projects\\OrchPrivate"
+    assert reloaded.subagents[1].embedded_mcp_servers[0].command is None
+
+    try:
+        save_resp = client.post("/api/blueprints", json={"blueprint": bp.model_dump(mode="json")})
+        assert save_resp.status_code == 200
+        get_resp = client.get(f"/api/blueprints/{bp_id}")
+        assert get_resp.status_code == 200
+        fetched = get_resp.json()["blueprint"]
+        assert [m["id"] for m in fetched["orchestrator"]["embedded_mcp_servers"]] == [
+            "sqlite",
+            "orch-private-sse",
+        ]
+        assert [m["id"] for m in fetched["subagents"][0]["embedded_mcp_servers"]] == ["sqlite"]
+    finally:
+        client.delete(f"/api/blueprints/{bp_id}")
+
+
+def test_embedded_and_independent_mcp_compilation_and_collision_namespacing():
+    """Verify CompiledMcpRegistry clean IDs, double & triple collision namespacing, Antigravity/Claude/OpenCode
+    compilation, OpenCode strict scoping for zero-MCP agents, unresolved shared ID parity, and Markdown rendering."""
+    from app.compilers.base import resolve_compiled_mcp_registry
+    from app.schemas.blueprint import (
+        AgentArchitecture,
+        BlueprintMetadata,
+        MCPServerSpec,
+        OrchestratorSpec,
+        SubagentSpec,
+    )
+
+    # Part A: Clean single embedded MCP + assigned independent MCP + unassigned independent MCP + zero-MCP subagent
+    bp_clean = AgentArchitecture(
+        metadata=BlueprintMetadata(id="test-clean-emb-compile", name="Clean Embedded Compile"),
+        mcp_servers=[
+            MCPServerSpec(
+                id="shared-docs",
+                description="Shared docs server",
+                transport="stdio",
+                command="npx",
+                args=["-y", "shared-docs-mcp"],
+            ),
+            MCPServerSpec(
+                id="public-wiki",
+                description="Unassigned workspace-wide wiki server",
+                transport="http",
+                url="https://wiki.internal/mcp",
+            ),
+        ],
+        orchestrator=OrchestratorSpec(
+            id="lead_orch",
+            mcp_servers=["shared-docs"],
+        ),
+        subagents=[
+            SubagentSpec(
+                id="planner",
+                name="Planner",
+                role="Plans safely",
+                system_prompt="Plan with private sqlite.",
+                mcp_servers=[],
+                embedded_mcp_servers=[
+                    MCPServerSpec(
+                        id="private-sqlite",
+                        description="Planner private SQLite",
+                        transport="stdio",
+                        command="uvx",
+                        args=["mcp-server-sqlite", "--db-path", "planner.db"],
+                    )
+                ],
+            ),
+            SubagentSpec(
+                id="coder",
+                name="Coder",
+                role="Implements features",
+                system_prompt="Code with shared docs.",
+                mcp_servers=["shared-docs"],
+            ),
+            SubagentSpec(
+                id="zero_mcp_agent",
+                name="Zero MCP Agent",
+                role="Pure local reviewer",
+                system_prompt="Review local files only.",
+                mcp_servers=[],
+                embedded_mcp_servers=[],
+            ),
+        ],
+    )
+
+    reg_clean = resolve_compiled_mcp_registry(bp_clean)
+    by_compiled = {e.compiled_id: e for e in reg_clean.entries}
+    assert set(by_compiled.keys()) == {"shared-docs", "public-wiki", "private-sqlite"}
+    assert by_compiled["private-sqlite"].scope == "embedded"
+    assert by_compiled["private-sqlite"].owner_agent_id == "planner"
+    assert by_compiled["private-sqlite"].was_namespaced is False
+    assert reg_clean.agent_compiled_ids("planner") == ["private-sqlite"]
+    assert reg_clean.agent_compiled_ids("coder") == ["shared-docs"]
+    assert reg_clean.agent_compiled_ids("zero_mcp_agent") == []
+
+    for harness in ("antigravity", "claude_code", "opencode"):
+        comp = compile_architecture(bp_clean, harness=harness, run_id="clean-emb")  # type: ignore[arg-type]
+        files_map = {f.relative_path: f.content for f in comp.files}
+
+        if harness == "antigravity":
+            root_md = files_map["GEMINI.md"]
+            plugin_p = f".agents/plugins/{bp_clean.metadata.id}"
+            assert root_md == files_map[f"{plugin_p}/rules/AGENTS.md"] or "## 6b. Connected MCP Servers" in files_map[f"{plugin_p}/rules/AGENTS.md"]
+            mcp_cfg = json.loads(files_map[f"{plugin_p}/mcp_config.json"])["mcpServers"]
+            assert set(mcp_cfg.keys()) == {"shared-docs", "public-wiki", "private-sqlite"}
+            assert "enable_mcp_tools: true" in files_map[f"{plugin_p}/agents/planner.md"]
+            assert "enable_mcp_tools: true" in files_map[f"{plugin_p}/agents/coder.md"]
+            assert "enable_mcp_tools: false" in files_map[f"{plugin_p}/agents/zero_mcp_agent.md"]
+            assert "`private-sqlite` (embedded)" in files_map[f"{plugin_p}/agents/planner.md"]
+            # Check GEMINI.md define_subagent EnableMCPTools
+            planner_block = root_md.split("### Subagent `planner`")[1].split("### Subagent `coder`")[0]
+            zero_block = root_md.split("### Subagent `zero_mcp_agent`")[1]
+            assert "`EnableMCPTools`: `true`" in planner_block
+            assert "`private-sqlite`" in planner_block
+            assert "`EnableMCPTools`: `false`" in zero_block
+
+        elif harness == "claude_code":
+            root_md = files_map["CLAUDE.md"]
+            mcp_json = json.loads(files_map[".mcp.json"])["mcpServers"]
+            assert set(mcp_json.keys()) == {"shared-docs", "public-wiki", "private-sqlite"}
+            settings_json = json.loads(files_map[".claude/settings.local.json"])
+            allow = settings_json["permissions"]["allow"]
+            assert "mcp__shared-docs__*" in allow
+            assert "mcp__public-wiki__*" in allow
+            assert "mcp__private-sqlite__*" in allow
+            planner_md = files_map[".claude/agents/planner.md"]
+            coder_md = files_map[".claude/agents/coder.md"]
+            zero_md = files_map[".claude/agents/zero_mcp_agent.md"]
+            assert "mcp__private-sqlite__*" in planner_md.splitlines()[3]
+            assert "mcp__shared-docs__*" not in planner_md.splitlines()[3]
+            assert "mcp__shared-docs__*" in coder_md.splitlines()[3]
+            assert "mcp__private-sqlite__*" not in coder_md.splitlines()[3]
+            assert "mcp__" not in zero_md.splitlines()[3]
+
+        elif harness == "opencode":
+            root_md = files_map["AGENTS.md"]
+            oc_json = json.loads(files_map["opencode.json"])
+            assert set(oc_json["mcp"].keys()) == {"shared-docs", "public-wiki", "private-sqlite"}
+            # planner: embedded private-sqlite=True, assigned shared-docs=False, unassigned workspace-wide public-wiki=True
+            assert oc_json["agent"]["planner"]["tools"]["private-sqlite*"] is True
+            assert oc_json["agent"]["planner"]["tools"]["shared-docs*"] is False
+            assert oc_json["agent"]["planner"]["tools"]["public-wiki*"] is True
+            # coder: shared-docs=True, private-sqlite=False, public-wiki=False
+            assert oc_json["agent"]["coder"]["tools"]["shared-docs*"] is True
+            assert oc_json["agent"]["coder"]["tools"]["private-sqlite*"] is False
+            assert oc_json["agent"]["coder"]["tools"]["public-wiki*"] is False
+            # zero_mcp_agent: NEVER receives planner's embedded private-sqlite or assigned shared-docs,
+            # while unassigned workspace-wide public-wiki remains True
+            assert oc_json["agent"]["zero_mcp_agent"]["tools"]["private-sqlite*"] is False
+            assert oc_json["agent"]["zero_mcp_agent"]["tools"]["shared-docs*"] is False
+            assert oc_json["agent"]["zero_mcp_agent"]["tools"]["public-wiki*"] is True
+
+        # Markdown contract assertions across all 3 harnesses
+        assert "`shared-docs` (shared)" in root_md
+        assert "`private-sqlite` (embedded)" in root_md
+        assert "## 6b. Connected MCP Servers & Agent Assignments" in root_md
+        assert "embedded on `planner`" in root_md
+
+    # Part B: Double & Triple Collision Auto-Namespacing + Unresolved shared ID parity
+    bp_collisions = AgentArchitecture(
+        metadata=BlueprintMetadata(id="test-collision-compile", name="Collision Namespacing"),
+        mcp_servers=[
+            MCPServerSpec(id="sqlite", command="uvx", args=["mcp-server-sqlite", "shared.db"]),
+            MCPServerSpec(id="coder__sqlite", command="python", args=["existing_namespaced.py"]),
+        ],
+        orchestrator=OrchestratorSpec(
+            id="lead_orch",
+            mcp_servers=["sqlite", "unresolved-legacy-mcp"],
+            embedded_mcp_servers=[
+                MCPServerSpec(id="sqlite", command="python", args=["orch_priv.py"]),
+                MCPServerSpec(id="dup_only", command="python", args=["orch_dup.py"]),
+            ],
+        ),
+        subagents=[
+            SubagentSpec(
+                id="planner",
+                name="Planner",
+                role="Plans",
+                system_prompt="Plan.",
+                mcp_servers=[],
+                embedded_mcp_servers=[
+                    MCPServerSpec(id="sqlite", command="python", args=["planner_priv.py"]),
+                    MCPServerSpec(id="dup_only", command="python", args=["planner_dup.py"]),
+                ],
+            ),
+            SubagentSpec(
+                id="coder",
+                name="Coder",
+                role="Codes",
+                system_prompt="Code.",
+                mcp_servers=["sqlite"],
+                embedded_mcp_servers=[
+                    MCPServerSpec(id="sqlite", command="python", args=["coder_priv.py"]),
+                ],
+            ),
+        ],
+    )
+
+    reg_col = resolve_compiled_mcp_registry(bp_collisions)
+    compiled_ids = [e.compiled_id for e in reg_col.entries]
+    assert compiled_ids == [
+        "sqlite",
+        "coder__sqlite",
+        "lead_orch__sqlite",
+        "lead_orch__dup_only",
+        "planner__sqlite",
+        "planner__dup_only",
+        "coder__sqlite_2",
+    ]
+    col_by_id = {e.compiled_id: e for e in reg_col.entries}
+    assert col_by_id["sqlite"].was_namespaced is False
+    assert col_by_id["coder__sqlite"].was_namespaced is False
+    assert col_by_id["lead_orch__sqlite"].was_namespaced is True
+    assert col_by_id["lead_orch__sqlite"].raw_id == "sqlite"
+    assert col_by_id["coder__sqlite_2"].was_namespaced is True
+    assert col_by_id["coder__sqlite_2"].raw_id == "sqlite"
+    assert col_by_id["planner__dup_only"].was_namespaced is True
+
+    # Unresolved string ID on orchestrator.mcp_servers is preserved by agent_compiled_ids for contract parity
+    assert reg_col.agent_compiled_ids("lead_orch") == [
+        "sqlite",
+        "unresolved-legacy-mcp",
+        "lead_orch__sqlite",
+        "lead_orch__dup_only",
+    ]
+    assert reg_col.agent_compiled_ids("coder") == ["sqlite", "coder__sqlite_2"]
+
+    # Part C: Embedded-only blueprint (bp.mcp_servers == []) still compiles MCP config files and ## 6b
+    bp_emb_only = AgentArchitecture(
+        metadata=BlueprintMetadata(id="test-emb-only", name="Embedded Only"),
+        mcp_servers=[],
+        subagents=[
+            SubagentSpec(
+                id="solo_worker",
+                name="Solo Worker",
+                role="Works with embedded MCP",
+                system_prompt="Use embedded.",
+                embedded_mcp_servers=[
+                    MCPServerSpec(id="solo-mcp", command="python", args=["solo.py"]),
+                ],
+            ),
+            SubagentSpec(
+                id="bystander",
+                name="Bystander",
+                role="Has no MCP",
+                system_prompt="No MCP.",
+            ),
+        ],
+    )
+    for harness in ("antigravity", "claude_code", "opencode"):
+        comp = compile_architecture(bp_emb_only, harness=harness, run_id="emb-only")  # type: ignore[arg-type]
+        files_map = {f.relative_path: f.content for f in comp.files}
+        if harness == "antigravity":
+            assert "## 6b. Connected MCP Servers & Agent Assignments" in files_map["GEMINI.md"]
+            agy_mcp = json.loads(files_map[".agents/plugins/test-emb-only/mcp_config.json"])["mcpServers"]
+            assert "solo-mcp" in agy_mcp
+        elif harness == "claude_code":
+            assert "## 6b. Connected MCP Servers & Agent Assignments" in files_map["CLAUDE.md"]
+            cc_mcp = json.loads(files_map[".mcp.json"])["mcpServers"]
+            assert "solo-mcp" in cc_mcp
+        elif harness == "opencode":
+            assert "## 6b. Connected MCP Servers & Agent Assignments" in files_map["AGENTS.md"]
+            oc_json = json.loads(files_map["opencode.json"])
+            assert "solo-mcp" in oc_json["mcp"]
+            assert oc_json["agent"]["solo_worker"]["tools"]["solo-mcp*"] is True
+            assert oc_json["agent"]["bystander"]["tools"]["solo-mcp*"] is False
+            assert oc_json["agent"]["lead_orchestrator" if "lead_orchestrator" in oc_json["agent"] else "root_orchestrator"]["tools"]["solo-mcp*"] is False
+
+    # Also verify collision-compiled Markdown notes raw ID when was_namespaced is True
+    cc_col = compile_architecture(bp_collisions, harness="claude_code", run_id="col-md")
+    cc_col_files = {f.relative_path: f.content for f in cc_col.files}
+    assert "`coder__sqlite_2` (embedded, raw ID: `sqlite`)" in cc_col_files["CLAUDE.md"]
+    assert "`coder__sqlite_2` (embedded, raw ID: `sqlite`)" in cc_col_files[".claude/agents/coder.md"]
+    assert "raw ID: `sqlite`" in cc_col_files["CLAUDE.md"]
+
+
+
 
 
 

@@ -50,10 +50,12 @@ class AntigravityAdapter(HarnessAdapter):
             is_tba_architecture,
             load_skill_bundle_files,
             render_subagent_system_prompt_body,
+            resolve_compiled_mcp_registry,
             resolve_effective_skill_slug,
         )
 
         blueprint.normalize_topology_edges()
+        registry = resolve_compiled_mcp_registry(blueprint)
         arch_id = blueprint.metadata.id
         plugin_prefix = f".agents/plugins/{arch_id}"
 
@@ -80,8 +82,11 @@ class AntigravityAdapter(HarnessAdapter):
             resolved_m = self.resolve_agent_model(sa)
             agy_enum = self._to_agy_subagent_model_enum(resolved_m, sa.model)
             eff_role = blueprint.effective_role_description(sa)
-            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, resolved_m).strip()
+            sa_prompt_body = render_subagent_system_prompt_body(
+                blueprint, sa, resolved_m, compiled_registry=registry
+            ).strip()
             enable_write_or_shell = sa.permissions.allow_write or sa.permissions.allow_shell
+            sa_mcp_ids = registry.agent_compiled_ids(sa.id)
             subagent_specs_lines.extend(
                 [
                     f"### Subagent `{sa.id}` — {sa.name}",
@@ -89,10 +94,10 @@ class AntigravityAdapter(HarnessAdapter):
                     f"  - `Name`: `\"{sa.id}\"`",
                     f"  - `Description`: {json.dumps(eff_role)}",
                     f"  - `EnableWriteTools`: `{str(enable_write_or_shell).lower()}` (Write: `{sa.permissions.allow_write}`, Shell: `{sa.permissions.allow_shell}`)",
-                    f"  - `EnableMCPTools`: `{str(len(sa.mcp_servers) > 0).lower()}`"
+                    f"  - `EnableMCPTools`: `{str(len(sa_mcp_ids) > 0).lower()}`"
                     + (
-                        f" (Assigned MCP Servers: {', '.join(f'`{m}`' for m in sa.mcp_servers)})"
-                        if sa.mcp_servers
+                        f" (Assigned MCP Servers: {', '.join(f'`{m}`' for m in sa_mcp_ids)})"
+                        if sa_mcp_ids
                         else ""
                     ),
                     f"- **`invoke_subagent` Model**: `\"{agy_enum}\"` (Configured Model: `{resolved_m}`, Max Turns: `{sa.max_turns}`)",
@@ -104,7 +109,11 @@ class AntigravityAdapter(HarnessAdapter):
                 ]
             )
 
-        agy_contract_body = self.render_routing_contract_markdown(blueprint) + "\n" + "\n".join(subagent_specs_lines)
+        agy_contract_body = (
+            self.render_routing_contract_markdown(blueprint, compiled_registry=registry)
+            + "\n"
+            + "\n".join(subagent_specs_lines)
+        )
 
         # 1. Root GEMINI.md (Official workspace-root always-on directory rule)
         root_gemini_content = (
@@ -150,8 +159,11 @@ class AntigravityAdapter(HarnessAdapter):
             model_tier = self.resolve_agent_model(sa)
             eff_role = blueprint.effective_role_description(sa)
             sa_desc = json.dumps(f"{sa.name} — {eff_role}")
-            enable_mcp = len(sa.mcp_servers) > 0
-            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, model_tier)
+            sa_mcp_ids = registry.agent_compiled_ids(sa.id)
+            enable_mcp = len(sa_mcp_ids) > 0
+            sa_prompt_body = render_subagent_system_prompt_body(
+                blueprint, sa, model_tier, compiled_registry=registry
+            )
             tools_str = ", ".join(sa.tools)
             subagent_md = (
                 "---\n"
@@ -326,9 +338,9 @@ class AntigravityAdapter(HarnessAdapter):
         )
 
         # 7. MCP Servers -> .agents/plugins/<arch_id>/mcp_config.json (official Antigravity location)
-        if blueprint.mcp_servers:
+        if registry.all_compiled_specs:
             mcp_servers_map = build_standard_mcp_servers_map(
-                blueprint.mcp_servers,
+                registry.all_compiled_specs,
                 workspace_dir=workspace_dir,
                 include_remote_type=False,
             )

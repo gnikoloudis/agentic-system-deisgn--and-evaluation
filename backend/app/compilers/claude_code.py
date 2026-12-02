@@ -56,8 +56,20 @@ class ClaudeCodeAdapter(HarnessAdapter):
     ) -> CompilationResult:
         files: List[CompiledFile] = []
 
+        from app.compilers.base import (
+            build_standard_mcp_servers_map,
+            load_skill_bundle_files,
+            normalize_single_line,
+            render_subagent_system_prompt_body,
+            resolve_compiled_mcp_registry,
+            resolve_effective_skill_slug,
+        )
+
+        blueprint.normalize_topology_edges()
+        registry = resolve_compiled_mcp_registry(blueprint)
+
         # 1. CLAUDE.md (Root Orchestrator & Topology Routing Contract)
-        claude_md_content = self.render_routing_contract_markdown(blueprint)
+        claude_md_content = self.render_routing_contract_markdown(blueprint, compiled_registry=registry)
         files.append(
             CompiledFile(
                 relative_path="CLAUDE.md",
@@ -67,24 +79,18 @@ class ClaudeCodeAdapter(HarnessAdapter):
         )
 
         # 2. Subagents -> .claude/agents/<id>.md
-        from app.compilers.base import (
-            load_skill_bundle_files,
-            normalize_single_line,
-            render_subagent_system_prompt_body,
-            resolve_effective_skill_slug,
-        )
-
-        blueprint.normalize_topology_edges()
         for sa in blueprint.subagents:
             sa_tools = self._map_tools(sa.tools, sa.permissions.allow_write, sa.permissions.allow_shell)
-            for mcp_id in sa.mcp_servers:
+            for mcp_id in registry.agent_compiled_ids(sa.id):
                 mcp_tool_glob = f"mcp__{mcp_id}__*"
                 if mcp_tool_glob not in sa_tools:
                     sa_tools.append(mcp_tool_glob)
             tools_str = ", ".join(sa_tools)
             model_id = self.resolve_agent_model(sa)
             sa_role_desc = normalize_single_line(blueprint.effective_role_description(sa))
-            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, model_id)
+            sa_prompt_body = render_subagent_system_prompt_body(
+                blueprint, sa, model_id, compiled_registry=registry
+            )
             subagent_md = (
                 "---\n"
                 f"name: {sa.id}\n"
@@ -167,7 +173,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             for default_cmd in ("pytest", "python", "git status", "git diff"):
                 _add_unique(allow_rules, f"Bash({default_cmd}*)")
 
-        for srv in blueprint.mcp_servers:
+        for srv in registry.all_compiled_specs:
             _add_unique(allow_rules, f"mcp__{srv.id}__*")
 
         for ag in all_agents:
@@ -236,11 +242,9 @@ class ClaudeCodeAdapter(HarnessAdapter):
         )
 
         # 5. MCP Servers -> .mcp.json (supports stdio, sse, and http transports)
-        from app.compilers.base import build_standard_mcp_servers_map
-
-        if blueprint.mcp_servers:
+        if registry.all_compiled_specs:
             mcp_servers_map = build_standard_mcp_servers_map(
-                blueprint.mcp_servers,
+                registry.all_compiled_specs,
                 workspace_dir=workspace_dir,
                 include_remote_type=True,
             )

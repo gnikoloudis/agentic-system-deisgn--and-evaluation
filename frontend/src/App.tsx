@@ -46,6 +46,13 @@ import {
   formatMcpServersJson,
   parseMcpServersPayload,
 } from "./utils/mcpJson";
+import {
+  cloneIndependentMcpToEmbedded,
+  findIndependentMcpPositionNearAgent,
+  getAgentsConnectedToIndependentMcp,
+  getSafeMcpLayoutKey,
+  moveIndependentMcpToEmbedded,
+} from "./utils/mcpScope";
 import type {
   ABComparisonResponse,
   AdvisorSuggestion,
@@ -127,7 +134,19 @@ export default function App() {
   const [mcpInlineJsonDraft, setMcpInlineJsonDraft] = useState<string>("");
   const [mcpInlineDirty, setMcpInlineDirty] = useState<boolean>(false);
   const [mcpInlineError, setMcpInlineError] = useState<string | null>(null);
+  const [convertTargetAgentId, setConvertTargetAgentId] = useState<string>("");
   const inlineDirtyRef = useRef<boolean>(false);
+
+  const handleSelectCanvasNode = useCallback((key: string) => {
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(key);
+  }, []);
+
+  const handleSelectAgentMcp = useCallback((agentCanvasKey: string, mcpId: string) => {
+    setSelectedNodeId(agentCanvasKey);
+    setFocusedAgentMcpId(mcpId);
+    setStudioRightPanel("inspector");
+  }, []);
 
   // Save / Save-As Blueprint modal & collapsible left sidebar state
   const [showSaveBlueprintModal, setShowSaveBlueprintModal] = useState<boolean>(false);
@@ -766,6 +785,7 @@ export default function App() {
       system_prompt: `You are ${newId}. Execute your delegated responsibility cleanly and return a concise summary.`,
       tools: ["read", "write", "edit", "grep", "glob", "bash"],
       mcp_servers: [],
+      embedded_mcp_servers: [],
       permissions: {
         allow_shell: true,
         allow_write: true,
@@ -1335,11 +1355,11 @@ export default function App() {
 
   const handleCreateAgentWithMcp = ({
     subagent,
-    newOrUpdatedMcps,
+    newIndependentMcps,
     connectFromOrchestrator,
   }: {
     subagent: SubagentSpec;
-    newOrUpdatedMcps: MCPServerSpec[];
+    newIndependentMcps: MCPServerSpec[];
     connectFromOrchestrator: boolean;
   }) => {
     const bp = latestBlueprintRef.current || selectedBlueprint;
@@ -1348,7 +1368,7 @@ export default function App() {
     const existingMcps = [...(bp.mcp_servers || [])];
     const mcpMap = new Map(existingMcps.map((m) => [m.id, m]));
     const nextMcps = [...existingMcps];
-    newOrUpdatedMcps.forEach((srv) => {
+    newIndependentMcps.forEach((srv) => {
       if (mcpMap.has(srv.id)) {
         const idx = nextMcps.findIndex((m) => m.id === srv.id);
         if (idx >= 0) nextMcps[idx] = srv;
@@ -1358,11 +1378,6 @@ export default function App() {
       mcpMap.set(srv.id, srv);
     });
 
-    const nextAgentIds = new Set([
-      bp.orchestrator.id,
-      ...bp.subagents.map((s) => s.id),
-      subagent.id,
-    ]);
     const nextMcpIds = new Set(nextMcps.map((m) => m.id));
     const nextLayoutNodes = { ...(bp.visual_layout?.nodes || {}) };
 
@@ -1381,16 +1396,6 @@ export default function App() {
       delete nextLayoutNodes[subagent.id];
     }
 
-    newOrUpdatedMcps.forEach((srv, idx) => {
-      const mcpKey = nextAgentIds.has(srv.id) ? makeCanvasNodeKey("mcp", srv.id) : srv.id;
-      if (!nextLayoutNodes[mcpKey] && !nextLayoutNodes[makeCanvasNodeKey("mcp", srv.id)]) {
-        nextLayoutNodes[mcpKey] =
-          srv.id === subagent.id
-            ? { x: subagentPos.x + 310, y: subagentPos.y + 80 }
-            : { x: 680, y: 300 + (existingMcps.length + idx) * 130 };
-      }
-    });
-
     const nextOrder = bp.topology.edges.length + 1;
     const nextEdges = connectFromOrchestrator
       ? [
@@ -1407,7 +1412,7 @@ export default function App() {
         ]
       : bp.topology.edges;
 
-    handleCanvasBlueprintChange({
+    let nextBp: AgentArchitecture = {
       ...bp,
       subagents: [...bp.subagents, subagent],
       mcp_servers: nextMcps,
@@ -1416,17 +1421,38 @@ export default function App() {
         edges: nextEdges,
       },
       visual_layout: { nodes: nextLayoutNodes },
+    };
+
+    newIndependentMcps.forEach((srv) => {
+      const mcpKey = getSafeMcpLayoutKey(nextBp, srv.id);
+      if (!nextBp.visual_layout.nodes[mcpKey] && !nextBp.visual_layout.nodes[makeCanvasNodeKey("mcp", srv.id)]) {
+        const pos = findIndependentMcpPositionNearAgent(nextBp, subagent.id);
+        nextBp = {
+          ...nextBp,
+          visual_layout: {
+            nodes: {
+              ...nextBp.visual_layout.nodes,
+              [mcpKey]: pos,
+            },
+          },
+        };
+      }
     });
+
+    handleCanvasBlueprintChange(nextBp);
 
     setFocusedAgentMcpId(null);
     setSelectedNodeId(makeCanvasNodeKey("subagent", subagent.id));
     setStudioRightPanel("inspector");
     setShowCreateAgentModal(false);
+    const embIds = (subagent.embedded_mcp_servers || []).map((m) => m.id);
+    const indepIds = subagent.mcp_servers || [];
+    const notes: string[] = [];
+    if (embIds.length > 0) notes.push(`embedded: ${embIds.join(", ")}`);
+    if (indepIds.length > 0) notes.push(`independent: ${indepIds.join(", ")}`);
     notify(
       `Created subagent '${subagent.id}'` +
-        ((subagent.mcp_servers || []).length > 0
-          ? ` with MCP(s): ${(subagent.mcp_servers || []).join(", ")}`
-          : "")
+        (notes.length > 0 ? ` (${notes.join(" | ")})` : "")
     );
   };
 
@@ -2172,7 +2198,7 @@ export default function App() {
                       className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-purple-950/60 hover:bg-purple-900/60 border border-purple-700/50 text-purple-200 text-[11px] font-medium cursor-pointer"
                     >
                       <Plus className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">MCP Server</span>
+                      <span className="truncate">Independent MCP</span>
                     </button>
                     <button
                       onClick={() => {
@@ -2185,7 +2211,7 @@ export default function App() {
                       className="col-span-2 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-purple-950/40 hover:bg-purple-900/50 border border-purple-700/40 text-purple-300 text-[11px] font-medium cursor-pointer"
                     >
                       <Code2 className="w-3.5 h-3.5 shrink-0" />
-                      Import MCP JSON (mcpServers)
+                      Import Independent MCP JSON
                     </button>
                   </div>
                 )}
@@ -2269,7 +2295,7 @@ export default function App() {
             </aside>
 
             {/* Center: Interactive React Flow Canvas */}
-            <div className="flex-1 flex flex-col relative">
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col relative">
               <div className="h-11 border-b border-slate-800 bg-slate-900/50 px-4 flex items-center justify-between text-xs gap-4">
                 <div className="flex items-center gap-2 flex-1 min-w-0">
                   <span className="text-[11px] text-slate-400 shrink-0">Blueprint Name:</span>
@@ -2325,22 +2351,15 @@ export default function App() {
                   <span className="inline-block w-2.5 h-2.5 rounded-full bg-purple-500 ml-2" /> MCP
                 </div>
               </div>
-              <div className="flex-1">
+              <div className="flex-1 min-w-0 min-h-0">
                 <ArchitectureCanvas
                   blueprint={selectedBlueprint}
                   targetHarness={runHarness}
                   harnessModels={harnessModels}
                   activeAgentId={activeAgentNode}
                   selectedNodeId={selectedNodeId}
-                  onSelectNode={(key) => {
-                    setFocusedAgentMcpId(null);
-                    setSelectedNodeId(key);
-                  }}
-                  onSelectAgentMcp={(agentCanvasKey, mcpId) => {
-                    setSelectedNodeId(agentCanvasKey);
-                    setFocusedAgentMcpId(mcpId);
-                    setStudioRightPanel("inspector");
-                  }}
+                  onSelectNode={handleSelectCanvasNode}
+                  onSelectAgentMcp={handleSelectAgentMcp}
                   onUpdateBlueprint={handleCanvasBlueprintChange}
                 />
               </div>
@@ -3352,14 +3371,19 @@ export default function App() {
 
                   {selectedMcpServer && (
                     <div className="space-y-3">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold uppercase tracking-wider text-purple-400">
-                          MCP Server: {selectedMcpServer.id}
-                        </span>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-bold uppercase tracking-wider text-purple-400">
+                            Independent MCP (Shared): {selectedMcpServer.id}
+                          </span>
+                          <p className="text-[10px] text-slate-400 mt-0.5">
+                            Edits to this shared server apply to all connected agents.
+                          </p>
+                        </div>
                         <button
                           onClick={() => deleteMcpServer(selectedMcpServer.id)}
-                          className="text-rose-400 hover:text-rose-300 flex items-center gap-1 text-[11px] cursor-pointer"
-                          title="Delete this MCP server and unassign from all agents"
+                          className="text-rose-400 hover:text-rose-300 flex items-center gap-1 text-[11px] cursor-pointer shrink-0"
+                          title="Delete this Independent MCP server and unassign from all agents"
                         >
                           <Trash2 className="w-3.5 h-3.5" /> Remove
                         </button>
@@ -3664,6 +3688,153 @@ export default function App() {
                           </label>
                         ))}
                       </div>
+
+                      {(() => {
+                        const connectedAgents = getAgentsConnectedToIndependentMcp(
+                          selectedBlueprint,
+                          selectedMcpServer.id
+                        );
+                        const allAgents: Array<{
+                          kind: "orchestrator" | "subagent";
+                          id: string;
+                          name: string;
+                        }> = [
+                          {
+                            kind: "orchestrator",
+                            id: selectedBlueprint.orchestrator.id,
+                            name: selectedBlueprint.orchestrator.name,
+                          },
+                          ...selectedBlueprint.subagents.map((sa) => ({
+                            kind: "subagent" as const,
+                            id: sa.id,
+                            name: sa.name,
+                          })),
+                        ];
+                        const candidateAgents =
+                          connectedAgents.length >= 2 ? connectedAgents : allAgents;
+                        const resolvedTarget =
+                          candidateAgents.find((a) => a.id === convertTargetAgentId) ||
+                          candidateAgents[0];
+
+                        const handleConvertSelectedMcp = () => {
+                          if (!resolvedTarget) return;
+                          if (connectedAgents.length >= 2) {
+                            const res = cloneIndependentMcpToEmbedded(
+                              selectedBlueprint,
+                              selectedMcpServer.id,
+                              resolvedTarget.kind,
+                              resolvedTarget.id
+                            );
+                            handleCanvasBlueprintChange(res.blueprint);
+                            setSelectedNodeId(
+                              makeCanvasNodeKey(resolvedTarget.kind, resolvedTarget.id)
+                            );
+                            setFocusedAgentMcpId(res.embeddedId);
+                            setStudioRightPanel("inspector");
+                            notify(
+                              `Cloned '${selectedMcpServer.id}' as private embedded '${res.embeddedId}' in '${resolvedTarget.id}' (shared node kept for remaining agents)`
+                            );
+                          } else {
+                            const target =
+                              connectedAgents.length === 1
+                                ? connectedAgents[0]
+                                : resolvedTarget;
+                            const res = moveIndependentMcpToEmbedded(
+                              selectedBlueprint,
+                              selectedMcpServer.id,
+                              target.kind,
+                              target.id
+                            );
+                            handleCanvasBlueprintChange(res.blueprint);
+                            setSelectedNodeId(makeCanvasNodeKey(target.kind, target.id));
+                            setFocusedAgentMcpId(res.embeddedId);
+                            setStudioRightPanel("inspector");
+                            notify(
+                              `Moved Independent MCP '${selectedMcpServer.id}' into '${target.id}' as private embedded '${res.embeddedId}'`
+                            );
+                          }
+                        };
+
+                        return (
+                          <div className="p-2.5 rounded-xl bg-slate-950 border border-indigo-800/50 space-y-2">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+                              Convert to Embedded (Private)
+                            </div>
+                            {connectedAgents.length === 1 ? (
+                              <div className="space-y-1.5">
+                                <div className="text-[10px] text-slate-400">
+                                  Connected only to{" "}
+                                  <code className="text-cyan-300">{connectedAgents[0].id}</code>.
+                                  Moving embeds this server privately inside that agent and removes
+                                  this standalone canvas node.
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={handleConvertSelectedMcp}
+                                  className="w-full py-1.5 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-[11px] cursor-pointer"
+                                >
+                                  Move &amp; Embed into `{connectedAgents[0].id}`
+                                </button>
+                              </div>
+                            ) : connectedAgents.length === 0 ? (
+                              <div className="space-y-1.5">
+                                <div className="text-[10px] text-slate-400">
+                                  Unassigned shared server. Choose an agent to move &amp; embed it
+                                  privately inside that agent:
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <select
+                                    value={resolvedTarget?.id || ""}
+                                    onChange={(e) => setConvertTargetAgentId(e.target.value)}
+                                    className="flex-1 bg-slate-900 border border-slate-800 rounded px-2 py-1 font-mono text-[11px] text-cyan-200"
+                                  >
+                                    {allAgents.map((ag) => (
+                                      <option key={ag.id} value={ag.id}>
+                                        {ag.id} ({ag.kind})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={handleConvertSelectedMcp}
+                                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-[11px] cursor-pointer shrink-0"
+                                  >
+                                    Move &amp; Embed into Selected Agent
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <div className="text-[10px] text-slate-400">
+                                  Shared by {connectedAgents.length} agents. Detach &amp; clone a
+                                  private copy into one agent while keeping this shared node intact
+                                  for the others:
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <select
+                                    value={resolvedTarget?.id || ""}
+                                    onChange={(e) => setConvertTargetAgentId(e.target.value)}
+                                    className="flex-1 bg-slate-900 border border-slate-800 rounded px-2 py-1 font-mono text-[11px] text-cyan-200"
+                                  >
+                                    {candidateAgents.map((ag) => (
+                                      <option key={ag.id} value={ag.id}>
+                                        {ag.id} ({ag.kind})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={handleConvertSelectedMcp}
+                                    className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold text-[11px] cursor-pointer shrink-0"
+                                  >
+                                    Detach &amp; Clone as Embedded
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Editable Standard mcpServers JSON & Modal Shortcut */}
                       <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
@@ -7299,7 +7470,7 @@ export default function App() {
               <div>
                 <div className="text-sm font-bold text-white flex items-center gap-2">
                   <Code2 className="w-4 h-4 text-purple-400" />
-                  Import MCP Server JSON Configuration
+                  Import Independent MCP Server JSON Configuration
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
                   Paste standard <code>{`{"mcpServers": { ... }}`}</code> JSON (supports comments, trailing commas,{" "}

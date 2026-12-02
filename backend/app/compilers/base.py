@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
+
+from pydantic import Field
 
 from app.config import DATA_DIR, ROOT_DIR, ensure_directories, settings
 from app.schemas.blueprint import (
@@ -23,6 +25,7 @@ from app.schemas.blueprint import (
     SubagentSpec,
 )
 from app.utils.unicode import (
+    SanitizedBaseModel,
     json_dumps_sanitized,
     json_loads_sanitized,
     read_text_sanitized,
@@ -534,6 +537,150 @@ def normalize_single_line(text: str, escape_pipes: bool = False) -> str:
     return collapsed
 
 
+class CompiledMcpEntry(SanitizedBaseModel):
+    """Resolved compiled MCP server entry (shared independent or per-agent embedded)."""
+
+    spec: MCPServerSpec
+    raw_id: str
+    compiled_id: str
+    scope: Literal["independent", "embedded"]
+    owner_agent_id: Optional[str] = None
+    assigned_agent_ids: List[str] = Field(default_factory=list)
+    was_namespaced: bool = False
+
+
+class CompiledMcpRegistry(SanitizedBaseModel):
+    """Registry of all compiled MCP servers (independent + embedded) and per-agent bindings."""
+
+    entries: List[CompiledMcpEntry] = Field(default_factory=list)
+    agent_shared_ids: Dict[str, List[str]] = Field(default_factory=dict)
+
+    @property
+    def all_compiled_specs(self) -> List[MCPServerSpec]:
+        return [entry.spec for entry in self.entries]
+
+    def entries_for_agent(self, agent_id: str) -> List[CompiledMcpEntry]:
+        return [
+            entry
+            for entry in self.entries
+            if (entry.scope == "independent" and agent_id in entry.assigned_agent_ids)
+            or (entry.scope == "embedded" and entry.owner_agent_id == agent_id)
+        ]
+
+    def agent_compiled_ids(self, agent_id: str) -> List[str]:
+        """Return ordered deduplicated union of an agent's independent mcp_servers IDs + its embedded compiled_ids."""
+        ordered: List[str] = []
+        seen: set[str] = set()
+        shared_ids = (
+            self.agent_shared_ids[agent_id]
+            if agent_id in self.agent_shared_ids
+            else [
+                e.compiled_id
+                for e in self.entries
+                if e.scope == "independent" and agent_id in e.assigned_agent_ids
+            ]
+        )
+        for mid in shared_ids:
+            cleaned = (mid or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                ordered.append(cleaned)
+        for entry in self.entries:
+            if entry.scope == "embedded" and entry.owner_agent_id == agent_id:
+                if entry.compiled_id not in seen:
+                    seen.add(entry.compiled_id)
+                    ordered.append(entry.compiled_id)
+        return ordered
+
+
+def resolve_compiled_mcp_registry(blueprint: AgentArchitecture) -> CompiledMcpRegistry:
+    """Resolve independent and embedded MCP servers with deterministic collision auto-namespacing."""
+    all_agents: List[Union[OrchestratorSpec, SubagentSpec]] = [
+        blueprint.orchestrator,
+        *blueprint.subagents,
+    ]
+    indep_ids = [srv.id for srv in blueprint.mcp_servers]
+    used_compiled_ids: set[str] = set(indep_ids)
+
+    id_counts: Dict[str, int] = {}
+    for srv in blueprint.mcp_servers:
+        id_counts[srv.id] = id_counts.get(srv.id, 0) + 1
+    for ag in all_agents:
+        for srv in ag.embedded_mcp_servers:
+            id_counts[srv.id] = id_counts.get(srv.id, 0) + 1
+
+    entries: List[CompiledMcpEntry] = []
+    for srv in blueprint.mcp_servers:
+        assigned = [ag.id for ag in all_agents if srv.id in ag.mcp_servers]
+        entries.append(
+            CompiledMcpEntry(
+                spec=srv.model_copy(deep=True),
+                raw_id=srv.id,
+                compiled_id=srv.id,
+                scope="independent",
+                owner_agent_id=None,
+                assigned_agent_ids=assigned,
+                was_namespaced=False,
+            )
+        )
+
+    for ag in all_agents:
+        for srv in ag.embedded_mcp_servers:
+            raw_id = srv.id
+            if id_counts.get(raw_id, 0) == 1 and raw_id not in used_compiled_ids:
+                compiled_id = raw_id
+                was_namespaced = False
+            else:
+                base_id = f"{ag.id}__{raw_id}"
+                compiled_id = base_id
+                suffix = 2
+                while compiled_id in used_compiled_ids:
+                    compiled_id = f"{base_id}_{suffix}"
+                    suffix += 1
+                was_namespaced = True
+            used_compiled_ids.add(compiled_id)
+            entries.append(
+                CompiledMcpEntry(
+                    spec=srv.model_copy(deep=True, update={"id": compiled_id}),
+                    raw_id=raw_id,
+                    compiled_id=compiled_id,
+                    scope="embedded",
+                    owner_agent_id=ag.id,
+                    assigned_agent_ids=[ag.id],
+                    was_namespaced=was_namespaced,
+                )
+            )
+
+    agent_shared_ids = {ag.id: list(ag.mcp_servers) for ag in all_agents}
+    return CompiledMcpRegistry(entries=entries, agent_shared_ids=agent_shared_ids)
+
+
+def _format_agent_mcp_badges(
+    agent_spec: Union[OrchestratorSpec, SubagentSpec],
+    compiled_registry: Optional[CompiledMcpRegistry] = None,
+) -> List[str]:
+    """Format an agent's shared and embedded MCP servers with explicit scope annotations."""
+    badges: List[str] = []
+    seen_shared: set[str] = set()
+    for m in agent_spec.mcp_servers:
+        cleaned = (m or "").strip()
+        if cleaned and cleaned not in seen_shared:
+            seen_shared.add(cleaned)
+            badges.append(f"`{cleaned}` (shared)")
+
+    if compiled_registry is not None:
+        for entry in compiled_registry.entries:
+            if entry.scope == "embedded" and entry.owner_agent_id == agent_spec.id:
+                if entry.was_namespaced:
+                    badges.append(f"`{entry.compiled_id}` (embedded, raw ID: `{entry.raw_id}`)")
+                else:
+                    badges.append(f"`{entry.compiled_id}` (embedded)")
+    else:
+        for srv in getattr(agent_spec, "embedded_mcp_servers", []) or []:
+            badges.append(f"`{srv.id}` (embedded)")
+    return badges
+
+
 def render_role_definition_markdown(role: Optional[RoleSpec]) -> str:
     """Render a linked RoleSpec as a markdown `## Role Definition` section."""
     if role is None:
@@ -557,6 +704,7 @@ def render_agent_runtime_constraints_markdown(
     assigned_skills: List[SkillSpec],
     resolved_model: str,
     role_description: Optional[str] = None,
+    compiled_registry: Optional[CompiledMcpRegistry] = None,
 ) -> str:
     """Render complete canvas-configured runtime constraints (tools, permissions, commands, skills, MCP) for an agent."""
     effective_role = role_description if role_description is not None else agent_spec.role
@@ -593,12 +741,13 @@ def render_agent_runtime_constraints_markdown(
             slug = resolve_effective_skill_slug(sk)
             lines.append(f"- **`/{slug}`** (`{sk.name}`): {sk.description}")
 
-    if agent_spec.mcp_servers:
+    mcp_badges = _format_agent_mcp_badges(agent_spec, compiled_registry)
+    if mcp_badges:
         lines.append("")
         lines.append("## Assigned MCP Servers")
         lines.append(
             "You are authorized to use MCP tools from: "
-            + ", ".join(f"`{m}`" for m in agent_spec.mcp_servers)
+            + ", ".join(mcp_badges)
             + "."
         )
 
@@ -609,8 +758,10 @@ def render_subagent_system_prompt_body(
     blueprint: AgentArchitecture,
     sa: SubagentSpec,
     resolved_model: str,
+    compiled_registry: Optional[CompiledMcpRegistry] = None,
 ) -> str:
     """Combine subagent system prompt, optional linked Role definition, and runtime constraints."""
+    registry = compiled_registry or resolve_compiled_mcp_registry(blueprint)
     linked_role = blueprint.role_for_subagent(sa)
     eff_role = blueprint.effective_role_description(sa)
     sa_skills = blueprint.skills_for_agent(sa.id)
@@ -627,6 +778,7 @@ def render_subagent_system_prompt_body(
         sa_skills,
         resolved_model,
         role_description=eff_role,
+        compiled_registry=registry,
     ).strip()
     if constraints_md:
         sections.append(constraints_md)
@@ -650,14 +802,18 @@ class HarnessAdapter(ABC):
     def resolve_agent_model(self, agent_spec: Union[OrchestratorSpec, SubagentSpec]) -> str:
         return self.resolve_model(agent_spec.model, getattr(agent_spec, "harness_models", None))
 
-    def render_routing_contract_markdown(self, bp: AgentArchitecture) -> str:
+    def render_routing_contract_markdown(
+        self,
+        bp: AgentArchitecture,
+        compiled_registry: Optional[CompiledMcpRegistry] = None,
+    ) -> str:
         """Compile the visual graph topology, subagent roster, permissions, and hooks into an explicit routing contract."""
         bp.normalize_topology_edges()
+        registry = compiled_registry or resolve_compiled_mcp_registry(bp)
         orch_resolved_model = self.resolve_agent_model(bp.orchestrator)
         orch_tools_str = ", ".join(f"`{t}`" for t in bp.orchestrator.tools) if bp.orchestrator.tools else "None"
-        orch_mcp_str = (
-            ", ".join(f"`{m}`" for m in bp.orchestrator.mcp_servers) if bp.orchestrator.mcp_servers else "None"
-        )
+        orch_mcp_badges = _format_agent_mcp_badges(bp.orchestrator, registry)
+        orch_mcp_str = ", ".join(orch_mcp_badges) if orch_mcp_badges else "None"
         orch_skills = bp.skills_for_agent(bp.orchestrator.id)
         orch_skills_str = (
             ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in orch_skills) if orch_skills else "None"
@@ -704,7 +860,8 @@ class HarnessAdapter(ABC):
                 sa_skills_str = (
                     ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in sa_skills) if sa_skills else "None"
                 )
-                mcp_str = ", ".join(f"`{m}`" for m in sa.mcp_servers) if sa.mcp_servers else "None"
+                sa_mcp_badges = _format_agent_mcp_badges(sa, registry)
+                mcp_str = ", ".join(sa_mcp_badges) if sa_mcp_badges else "None"
                 sa_role_cell = normalize_single_line(
                     bp.effective_role_description(sa),
                     escape_pipes=True,
@@ -768,15 +925,10 @@ class HarnessAdapter(ABC):
                 )
             lines.append("")
 
-        if bp.mcp_servers:
+        if registry.entries:
             lines.append("## 6b. Connected MCP Servers & Agent Assignments")
-            for srv in bp.mcp_servers:
-                assigned_agents: List[str] = []
-                if srv.id in bp.orchestrator.mcp_servers:
-                    assigned_agents.append(f"`{bp.orchestrator.id}`")
-                for sa in bp.subagents:
-                    if srv.id in sa.mcp_servers:
-                        assigned_agents.append(f"`{sa.id}`")
+            for entry in registry.entries:
+                srv = entry.spec
                 is_remote = srv.transport in ("sse", "http") and bool(srv.url)
                 endpoint = (
                     f"`{srv.url}`"
@@ -786,9 +938,19 @@ class HarnessAdapter(ABC):
                 cwd_val = (srv.cwd or "").strip()
                 cwd_part = f" (cwd: `{cwd_val}`)" if (not is_remote and cwd_val) else ""
                 desc_part = f" — {srv.description}" if srv.description else ""
-                assigned_str = ", ".join(assigned_agents) if assigned_agents else "*Unassigned (workspace-wide)*"
+                if entry.scope == "embedded":
+                    scope_note = (
+                        f"embedded on `{entry.owner_agent_id}`, raw ID: `{entry.raw_id}`"
+                        if entry.was_namespaced
+                        else f"embedded on `{entry.owner_agent_id}`"
+                    )
+                    assigned_str = f"`{entry.owner_agent_id}` (embedded)"
+                else:
+                    scope_note = "shared"
+                    assigned_agents = [f"`{aid}`" for aid in entry.assigned_agent_ids]
+                    assigned_str = ", ".join(assigned_agents) if assigned_agents else "*Unassigned (workspace-wide)*"
                 lines.append(
-                    f"- **`{srv.id}`** (`{srv.transport}`: {endpoint}){cwd_part}{desc_part} | **Assigned to**: {assigned_str}"
+                    f"- **`{entry.compiled_id}`** [{scope_note}] (`{srv.transport}`: {endpoint}){cwd_part}{desc_part} | **Assigned to**: {assigned_str}"
                 )
             lines.append("")
 

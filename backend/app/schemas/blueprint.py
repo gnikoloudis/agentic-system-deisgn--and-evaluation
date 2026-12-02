@@ -42,6 +42,33 @@ class ExecutionBudgets(SanitizedBaseModel):
     context_compaction_threshold_pct: int = Field(default=80, ge=20, le=99)
 
 
+class MCPServerSpec(SanitizedBaseModel):
+    id: str = Field(..., description="MCP server name")
+    description: str = Field(default="", description="What tools or external systems this MCP server exposes")
+    transport: Literal["stdio", "sse", "http"] = Field(default="stdio")
+    command: Optional[str] = Field(default=None, description="Executable for stdio MCP server")
+    args: List[str] = Field(default_factory=list)
+    cwd: Optional[str] = Field(default=None, description="Optional working directory for stdio MCP server")
+    url: Optional[str] = Field(default=None, description="Endpoint URL for sse/http MCP server")
+    headers: Dict[str, str] = Field(default_factory=dict, description="Optional HTTP headers for sse/http MCP server")
+    env: Dict[str, str] = Field(default_factory=dict)
+
+
+def _dedup_and_validate_embedded_mcps(servers: List[MCPServerSpec]) -> List[MCPServerSpec]:
+    """Strip embedded MCP IDs, reject empty IDs, and deduplicate within a single agent (first wins)."""
+    seen_ids: set[str] = set()
+    deduped: List[MCPServerSpec] = []
+    for srv in servers:
+        cleaned = (srv.id or "").strip()
+        if not cleaned:
+            raise ValueError("Embedded MCP server id must be non-empty.")
+        if cleaned in seen_ids:
+            continue
+        seen_ids.add(cleaned)
+        deduped.append(srv if srv.id == cleaned else srv.model_copy(update={"id": cleaned}))
+    return deduped
+
+
 class OrchestratorSpec(SanitizedBaseModel):
     id: str = Field(default="root_orchestrator")
     name: str = Field(default="Lead Orchestrator")
@@ -64,8 +91,22 @@ class OrchestratorSpec(SanitizedBaseModel):
         default_factory=list,
         description="Assigned MCP server IDs this orchestrator is authorized to use",
     )
+    embedded_mcp_servers: List[MCPServerSpec] = Field(
+        default_factory=list,
+        description="Private MCP server configurations embedded directly inside this agent",
+    )
     permissions: AgentPermissions = Field(default_factory=AgentPermissions)
     budgets: ExecutionBudgets = Field(default_factory=ExecutionBudgets)
+
+    @field_validator("mcp_servers", "embedded_mcp_servers", mode="before")
+    @classmethod
+    def _coerce_none_mcp_lists(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+    @field_validator("embedded_mcp_servers", mode="after")
+    @classmethod
+    def _validate_embedded_mcp_servers(cls, v: List[MCPServerSpec]) -> List[MCPServerSpec]:
+        return _dedup_and_validate_embedded_mcps(v)
 
 
 class RoleSpec(SanitizedBaseModel):
@@ -110,8 +151,22 @@ class SubagentSpec(SanitizedBaseModel):
         default_factory=list,
         description="Assigned MCP server IDs this subagent is authorized to use",
     )
+    embedded_mcp_servers: List[MCPServerSpec] = Field(
+        default_factory=list,
+        description="Private MCP server configurations embedded directly inside this agent",
+    )
     permissions: AgentPermissions = Field(default_factory=AgentPermissions)
     max_turns: int = Field(default=20, ge=1, le=200)
+
+    @field_validator("mcp_servers", "embedded_mcp_servers", mode="before")
+    @classmethod
+    def _coerce_none_mcp_lists(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+    @field_validator("embedded_mcp_servers", mode="after")
+    @classmethod
+    def _validate_embedded_mcp_servers(cls, v: List[MCPServerSpec]) -> List[MCPServerSpec]:
+        return _dedup_and_validate_embedded_mcps(v)
 
     @field_validator("role", mode="before")
     @classmethod
@@ -174,18 +229,6 @@ class HookSpec(SanitizedBaseModel):
         default="Action blocked by architecture guardrail hook.",
         description="Message returned to the agent when blocked or warned",
     )
-
-
-class MCPServerSpec(SanitizedBaseModel):
-    id: str = Field(..., description="MCP server name")
-    description: str = Field(default="", description="What tools or external systems this MCP server exposes")
-    transport: Literal["stdio", "sse", "http"] = Field(default="stdio")
-    command: Optional[str] = Field(default=None, description="Executable for stdio MCP server")
-    args: List[str] = Field(default_factory=list)
-    cwd: Optional[str] = Field(default=None, description="Optional working directory for stdio MCP server")
-    url: Optional[str] = Field(default=None, description="Endpoint URL for sse/http MCP server")
-    headers: Dict[str, str] = Field(default_factory=dict, description="Optional HTTP headers for sse/http MCP server")
-    env: Dict[str, str] = Field(default_factory=dict)
 
 
 class TopologyEdge(SanitizedBaseModel):
@@ -254,7 +297,7 @@ class AgentArchitecture(SanitizedBaseModel):
     @model_validator(mode="before")
     @classmethod
     def normalize_inline_agent_mcp_blocks(cls, data: Any) -> Any:
-        """Hoist inline MCP dicts from orchestrator/subagent `mcp_servers` into top-level `mcp_servers`."""
+        """Hoist inline MCP dicts from legacy agent `mcp_servers`, and normalize `embedded_mcp_servers` in-place without hoisting."""
         data = sanitize_unicode_data(data)
         if not isinstance(data, dict):
             return data
@@ -290,7 +333,7 @@ class AgentArchitecture(SanitizedBaseModel):
             else:
                 command = str(raw_cmd) if raw_cmd is not None else None
                 args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
-            if transport == "stdio" and not command:
+            if transport == "stdio" and not command and ("command" not in cfg or cfg.get("command") == ""):
                 command = "npx"
 
             raw_cwd = cfg.get("cwd")
@@ -354,28 +397,65 @@ class AgentArchitecture(SanitizedBaseModel):
         def _normalize_agent(agent: Any) -> Any:
             if not isinstance(agent, dict):
                 return agent
-            raw_list = agent.get("mcp_servers")
-            if not isinstance(raw_list, list):
-                return agent
             agent = dict(agent)
-            norm_ids: List[str] = []
-            seen_agent_ids: set[str] = set()
-            for el in raw_list:
-                if isinstance(el, str):
-                    sid = el.strip()
-                    if sid and sid not in seen_agent_ids:
-                        seen_agent_ids.add(sid)
-                        norm_ids.append(sid)
-                elif isinstance(el, dict):
-                    for spec_dict in _extract_inline_entries(el):
-                        sid = spec_dict["id"]
-                        if sid not in existing_top_ids:
-                            raw_top_mcps.append(spec_dict)
-                            existing_top_ids.add(sid)
-                        if sid not in seen_agent_ids:
-                            seen_agent_ids.add(sid)
-                            norm_ids.append(sid)
-            agent["mcp_servers"] = norm_ids
+
+            if "mcp_servers" in agent:
+                raw_list = agent.get("mcp_servers")
+                if raw_list is None:
+                    agent["mcp_servers"] = []
+                elif isinstance(raw_list, list):
+                    norm_ids: List[str] = []
+                    seen_agent_ids: set[str] = set()
+                    for el in raw_list:
+                        if isinstance(el, str):
+                            sid = el.strip()
+                            if sid and sid not in seen_agent_ids:
+                                seen_agent_ids.add(sid)
+                                norm_ids.append(sid)
+                        elif isinstance(el, dict):
+                            for spec_dict in _extract_inline_entries(el):
+                                sid = spec_dict["id"]
+                                if sid not in existing_top_ids:
+                                    raw_top_mcps.append(spec_dict)
+                                    existing_top_ids.add(sid)
+                                if sid not in seen_agent_ids:
+                                    seen_agent_ids.add(sid)
+                                    norm_ids.append(sid)
+                    agent["mcp_servers"] = norm_ids
+
+            if "embedded_mcp_servers" in agent:
+                raw_emb = agent.get("embedded_mcp_servers")
+                if raw_emb is None:
+                    agent["embedded_mcp_servers"] = []
+                elif isinstance(raw_emb, list):
+                    norm_emb: List[Any] = []
+                    seen_emb_ids: set[str] = set()
+                    for el in raw_emb:
+                        if isinstance(el, MCPServerSpec):
+                            sid = (el.id or "").strip()
+                            if not sid:
+                                norm_emb.append(el)
+                            elif sid not in seen_emb_ids:
+                                seen_emb_ids.add(sid)
+                                norm_emb.append(el)
+                        elif isinstance(el, dict):
+                            if (
+                                "id" in el
+                                and not str(el.get("id") or "").strip()
+                                and not isinstance(el.get("mcpServers"), dict)
+                                and not isinstance(el.get("mcp"), dict)
+                            ):
+                                norm_emb.append(el)
+                            else:
+                                for spec_dict in _extract_inline_entries(el):
+                                    sid = spec_dict["id"]
+                                    if sid not in seen_emb_ids:
+                                        seen_emb_ids.add(sid)
+                                        norm_emb.append(spec_dict)
+                        else:
+                            norm_emb.append(el)
+                    agent["embedded_mcp_servers"] = norm_emb
+
             return agent
 
         if "orchestrator" in data:

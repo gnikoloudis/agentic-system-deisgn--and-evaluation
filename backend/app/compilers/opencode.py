@@ -34,8 +34,23 @@ class OpenCodeAdapter(HarnessAdapter):
     ) -> CompilationResult:
         files: List[CompiledFile] = []
 
+        from app.compilers.base import (
+            build_opencode_local_command,
+            get_harness_models_config,
+            is_tba_architecture,
+            load_skill_bundle_files,
+            render_subagent_system_prompt_body,
+            resolve_compiled_mcp_registry,
+            resolve_effective_skill_slug,
+            resolve_mcp_args,
+            resolve_mcp_cwd,
+        )
+
+        blueprint.normalize_topology_edges()
+        registry = resolve_compiled_mcp_registry(blueprint)
+
         # 1. AGENTS.md (Root Orchestrator & Topology Routing Contract)
-        agents_md_content = self.render_routing_contract_markdown(blueprint)
+        agents_md_content = self.render_routing_contract_markdown(blueprint, compiled_registry=registry)
         files.append(
             CompiledFile(
                 relative_path="AGENTS.md",
@@ -45,18 +60,22 @@ class OpenCodeAdapter(HarnessAdapter):
         )
 
         # 2. Primary Orchestrator & Subagents -> .opencode/agent/<id>.md
-        all_mcp_ids = [srv.id for srv in blueprint.mcp_servers]
-
-        def _build_agent_mcp_tools(assigned: List[str]) -> Dict[str, bool]:
+        def _build_agent_mcp_tools(agent_id: str, assigned_shared_ids: List[str]) -> Dict[str, bool]:
             tool_flags: Dict[str, bool] = {}
-            for mid in all_mcp_ids:
-                tool_flags[f"{mid}*"] = (mid in assigned) if assigned else True
+            assigned_shared = set(assigned_shared_ids)
+            for entry in registry.entries:
+                if entry.scope == "embedded":
+                    tool_flags[f"{entry.compiled_id}*"] = entry.owner_agent_id == agent_id
+                elif assigned_shared:
+                    tool_flags[f"{entry.compiled_id}*"] = entry.compiled_id in assigned_shared
+                else:
+                    tool_flags[f"{entry.compiled_id}*"] = len(entry.assigned_agent_ids) == 0
             return tool_flags
 
         orch_model = self.resolve_agent_model(blueprint.orchestrator)
         orch_id = blueprint.orchestrator.id
         orch_desc = json.dumps(f"{blueprint.orchestrator.name} — {blueprint.orchestrator.role}")
-        orch_mcp_tools = _build_agent_mcp_tools(blueprint.orchestrator.mcp_servers)
+        orch_mcp_tools = _build_agent_mcp_tools(orch_id, blueprint.orchestrator.mcp_servers)
         orch_mcp_yaml = "".join(f"  {k}: {str(v).lower()}\n" for k, v in orch_mcp_tools.items())
         orch_md = (
             "---\n"
@@ -95,22 +114,16 @@ class OpenCodeAdapter(HarnessAdapter):
             },
         }
 
-        from app.compilers.base import (
-            is_tba_architecture,
-            load_skill_bundle_files,
-            render_subagent_system_prompt_body,
-            resolve_effective_skill_slug,
-        )
-
-        blueprint.normalize_topology_edges()
         for sa in blueprint.subagents:
             model_id = self.resolve_agent_model(sa)
             eff_role = blueprint.effective_role_description(sa)
             sa_desc_text = f"{sa.name} — {eff_role}"
             sa_desc = json.dumps(sa_desc_text)
-            sa_mcp_tools = _build_agent_mcp_tools(sa.mcp_servers)
+            sa_mcp_tools = _build_agent_mcp_tools(sa.id, sa.mcp_servers)
             sa_mcp_yaml = "".join(f"  {k}: {str(v).lower()}\n" for k, v in sa_mcp_tools.items())
-            sa_prompt_body = render_subagent_system_prompt_body(blueprint, sa, model_id)
+            sa_prompt_body = render_subagent_system_prompt_body(
+                blueprint, sa, model_id, compiled_registry=registry
+            )
             sa_prompt_doc = f"# {sa.name} (`{sa.id}`)\n\n{sa_prompt_body}"
             sa_tools_lower = {t.lower() for t in sa.tools}
             subagent_md = (
@@ -270,8 +283,6 @@ class OpenCodeAdapter(HarnessAdapter):
             )
 
         # 4. opencode.json (Root config, custom enterprise providers, agent roster, permissions, MCP servers)
-        from app.compilers.base import get_harness_models_config
-
         models_cfg = get_harness_models_config()
         custom_providers_list = models_cfg.get("custom_providers", [])
         provider_config_map: Dict[str, Any] = {}
@@ -323,21 +334,15 @@ class OpenCodeAdapter(HarnessAdapter):
         }
         if provider_config_map:
             opencode_json["provider"] = provider_config_map
-        from app.compilers.base import (
-            build_opencode_local_command,
-            resolve_mcp_args,
-            resolve_mcp_cwd,
-        )
-
         opencode_notes: List[str] = [
             "Compiled orchestrator & topology contract into AGENTS.md and opencode.json",
             f"Generated {len(blueprint.subagents)} subagent(s) in .opencode/agent/",
             "Generated .opencode/plugin/harness_eval_telemetry.ts for real-time hook enforcement",
         ]
 
-        if blueprint.mcp_servers:
+        if registry.all_compiled_specs:
             mcp_map: Dict[str, Any] = {}
-            for srv in blueprint.mcp_servers:
+            for srv in registry.all_compiled_specs:
                 if srv.transport in ("sse", "http") and srv.url:
                     oc_remote_entry: Dict[str, Any] = {
                         "type": "remote",

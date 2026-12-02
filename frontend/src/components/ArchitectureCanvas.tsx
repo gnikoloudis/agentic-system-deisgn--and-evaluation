@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   ReactFlow,
   Background,
@@ -25,8 +25,16 @@ import {
   Lock,
   Terminal,
 } from "lucide-react";
-import type { AgentArchitecture, HarnessModelsConfig, HarnessType } from "../types";
+import type {
+  AgentArchitecture,
+  HarnessModelsConfig,
+  HarnessType,
+  MCPServerSpec,
+} from "../types";
+import { getAgentsConnectedToIndependentMcp } from "../utils/mcpScope";
 import { getEffectiveRoleDescription, getRoleForSubagent } from "../utils/roles";
+
+const FIT_VIEW_OPTIONS = { padding: 0.22 } as const;
 
 export type CanvasNodeKind = "orchestrator" | "subagent" | "skill" | "hook" | "mcp";
 
@@ -65,11 +73,56 @@ interface CustomNodeData extends Record<string, unknown> {
   allowShell?: boolean;
   allowNetwork?: boolean;
   toolsCount?: number;
+  connectedAgentsCount?: number;
   mcpBindings?: AgentMcpBindingItem[];
   onSelectAgentMcp?: (agentCanvasKey: string, mcpId: string) => void;
   canvasKey?: string;
   isActive?: boolean;
   isSelected?: boolean;
+}
+
+function areMcpBindingsEqual(
+  a?: AgentMcpBindingItem[],
+  b?: AgentMcpBindingItem[]
+): boolean {
+  if (a === b) return true;
+  const listA = a || [];
+  const listB = b || [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i++) {
+    if (
+      listA[i].id !== listB[i].id ||
+      listA[i].transport !== listB[i].transport ||
+      listA[i].summary !== listB[i].summary ||
+      (listA[i].cwd || null) !== (listB[i].cwd || null)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areNodeDataEqual(a: CustomNodeData, b: CustomNodeData): boolean {
+  return (
+    a.label === b.label &&
+    a.nodeType === b.nodeType &&
+    a.subtitle === b.subtitle &&
+    (a.roleId || null) === (b.roleId || null) &&
+    (a.roleName || null) === (b.roleName || null) &&
+    Boolean(a.roleMissing) === Boolean(b.roleMissing) &&
+    a.model === b.model &&
+    a.resolvedModel === b.resolvedModel &&
+    Boolean(a.allowWrite) === Boolean(b.allowWrite) &&
+    Boolean(a.allowShell) === Boolean(b.allowShell) &&
+    Boolean(a.allowNetwork) === Boolean(b.allowNetwork) &&
+    (a.toolsCount ?? 0) === (b.toolsCount ?? 0) &&
+    (a.connectedAgentsCount ?? 0) === (b.connectedAgentsCount ?? 0) &&
+    a.canvasKey === b.canvasKey &&
+    Boolean(a.isActive) === Boolean(b.isActive) &&
+    Boolean(a.isSelected) === Boolean(b.isSelected) &&
+    a.onSelectAgentMcp === b.onSelectAgentMcp &&
+    areMcpBindingsEqual(a.mcpBindings, b.mcpBindings)
+  );
 }
 
 function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
@@ -90,7 +143,7 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
     subagent: "SUBAGENT",
     skill: "SKILL / COMMAND",
     hook: "GUARDRAIL HOOK",
-    mcp: "MCP SERVER",
+    mcp: "INDEPENDENT MCP",
   };
 
   const IconComponent =
@@ -134,10 +187,30 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
         {hasMcps && (
           <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-950/90 text-purple-200 border border-purple-500/60 shrink-0">
             <Wrench className="w-2.5 h-2.5 text-purple-300" />
-            MCP ×{mcpBindings.length}
+            Embedded ×{mcpBindings.length}
           </span>
         )}
       </div>
+
+      {data.nodeType === "mcp" && typeof data.connectedAgentsCount === "number" && (
+        <div className="mb-1.5 flex items-center gap-1 flex-wrap">
+          <span
+            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+              data.connectedAgentsCount >= 2
+                ? "bg-purple-950/90 text-purple-200 border-purple-500/60"
+                : data.connectedAgentsCount === 1
+                  ? "bg-cyan-950/80 text-cyan-200 border-cyan-700/60"
+                  : "bg-slate-800/90 text-slate-400 border-slate-700"
+            }`}
+          >
+            {data.connectedAgentsCount >= 2
+              ? `Shared · ${data.connectedAgentsCount} agents`
+              : data.connectedAgentsCount === 1
+                ? "Connected · 1 agent"
+                : "Unassigned"}
+          </span>
+        </div>
+      )}
 
       {data.model && (
         <div className="mb-1.5 flex items-center gap-1 flex-wrap">
@@ -221,7 +294,7 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
           {hasMcps && (
             <div className="rounded-lg border border-purple-500/45 bg-purple-950/35 px-2 py-1.5 mt-2 space-y-1">
               <div className="text-[9px] font-bold uppercase tracking-wider text-purple-300/90">
-                MCP Servers
+                Embedded MCPs (Private)
               </div>
               {mcpBindings.map((b) => (
                 <button
@@ -233,7 +306,7 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
                       data.onSelectAgentMcp(data.canvasKey, b.id);
                     }
                   }}
-                  title={`Click to configure MCP server '${b.id}' inline`}
+                  title={`Click to configure private embedded MCP '${b.id}'`}
                   className="nodrag nopan w-full text-left rounded bg-slate-950/75 hover:bg-purple-950/70 border border-purple-800/50 hover:border-purple-400/70 px-1.5 py-1 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between gap-1.5">
@@ -295,6 +368,18 @@ export const ArchitectureCanvas: React.FC<Props> = ({
   onSelectAgentMcp,
   onUpdateBlueprint,
 }) => {
+  const onSelectAgentMcpRef = useRef(onSelectAgentMcp);
+  useEffect(() => {
+    onSelectAgentMcpRef.current = onSelectAgentMcp;
+  }, [onSelectAgentMcp]);
+
+  const stableOnSelectAgentMcp = useCallback(
+    (agentCanvasKey: string, mcpId: string) => {
+      onSelectAgentMcpRef.current?.(agentCanvasKey, mcpId);
+    },
+    []
+  );
+
   const resolveNodeModel = useCallback(
     (tierOrId: string, overrides?: Record<string, string>) => {
       if (overrides && overrides[targetHarness]?.trim()) {
@@ -317,7 +402,6 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     const skillIds = new Set(blueprint.skills.map((s) => s.id));
     const hookIds = new Set(blueprint.hooks.map((h) => h.id));
     const mcpIds = new Set((blueprint.mcp_servers || []).map((m) => m.id));
-    const mcpMap = new Map((blueprint.mcp_servers || []).map((m) => [m.id, m]));
 
     const parsedSelected = selectedNodeId ? parseCanvasNodeKey(selectedNodeId) : null;
     const isNodeSelected = (kind: CanvasNodeKind, id: string): boolean => {
@@ -346,17 +430,10 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       return layout[id] || defaultPos;
     };
 
-    const buildAgentMcpBindings = (mcpIdsList: string[] = []): AgentMcpBindingItem[] =>
-      mcpIdsList.map((mid) => {
-        const srv = mcpMap.get(mid);
-        if (!srv) {
-          return {
-            id: mid,
-            transport: "missing",
-            summary: "Unconfigured — click to define",
-            cwd: null,
-          };
-        }
+    const buildEmbeddedMcpBindings = (
+      embeddedList: MCPServerSpec[] = []
+    ): AgentMcpBindingItem[] =>
+      embeddedList.map((srv) => {
         const summary =
           srv.transport === "stdio"
             ? `${srv.command || "npx"} ${(srv.args || []).slice(0, 2).join(" ")}`.trim()
@@ -390,8 +467,10 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         allowShell: blueprint.orchestrator.permissions.allow_shell,
         allowNetwork: blueprint.orchestrator.permissions.allow_network,
         toolsCount: (blueprint.orchestrator.tools || []).length,
-        mcpBindings: buildAgentMcpBindings(blueprint.orchestrator.mcp_servers || []),
-        onSelectAgentMcp,
+        mcpBindings: buildEmbeddedMcpBindings(
+          blueprint.orchestrator.embedded_mcp_servers || []
+        ),
+        onSelectAgentMcp: stableOnSelectAgentMcp,
         canvasKey: orchCanvasKey,
         isActive: activeAgentId === blueprint.orchestrator.id,
         isSelected: isNodeSelected("orchestrator", blueprint.orchestrator.id),
@@ -423,8 +502,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           allowShell: sa.permissions.allow_shell,
           allowNetwork: sa.permissions.allow_network,
           toolsCount: (sa.tools || []).length,
-          mcpBindings: buildAgentMcpBindings(sa.mcp_servers || []),
-          onSelectAgentMcp,
+          mcpBindings: buildEmbeddedMcpBindings(sa.embedded_mcp_servers || []),
+          onSelectAgentMcp: stableOnSelectAgentMcp,
           canvasKey: saCanvasKey,
           isActive: activeAgentId === sa.id,
           isSelected: isNodeSelected("subagent", sa.id),
@@ -466,13 +545,14 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       });
     });
 
-    // 5. MCP Servers
+    // 5. Standalone Independent MCP Servers
     (blueprint.mcp_servers || []).forEach((srv, idx) => {
       const pos = getNodePosition("mcp", srv.id, { x: 680, y: 300 + idx * 130 });
       const endpointLabel =
         srv.transport === "stdio"
           ? `${srv.command || "npx"} ${(srv.args || []).slice(0, 2).join(" ")}`.trim()
           : srv.url || srv.transport;
+      const connectedAgentsCount = getAgentsConnectedToIndependentMcp(blueprint, srv.id).length;
       flowNodes.push({
         id: makeCanvasNodeKey("mcp", srv.id),
         type: "architectureNode",
@@ -481,6 +561,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           label: srv.id,
           nodeType: "mcp",
           subtitle: srv.description || `[${srv.transport.toUpperCase()}] ${endpointLabel}`,
+          connectedAgentsCount,
           isActive: false,
           isSelected: isNodeSelected("mcp", srv.id),
         },
@@ -636,14 +717,51 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     });
 
     return { flowNodes, flowEdges };
-  }, [blueprint, activeAgentId, selectedNodeId, resolveNodeModel, onSelectAgentMcp]);
+  }, [blueprint, activeAgentId, selectedNodeId, resolveNodeModel, stableOnSelectAgentMcp]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodesAndEdges.flowNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(initialNodesAndEdges.flowEdges);
 
   useEffect(() => {
-    setNodes(initialNodesAndEdges.flowNodes);
-    setEdges(initialNodesAndEdges.flowEdges);
+    setNodes((prevNodes) => {
+      const prevById = new Map(prevNodes.map((n) => [n.id, n]));
+      return initialNodesAndEdges.flowNodes.map((nextNode) => {
+        const prev = prevById.get(nextNode.id);
+        if (!prev) return nextNode;
+        const unchanged =
+          prev.type === nextNode.type &&
+          prev.position.x === nextNode.position.x &&
+          prev.position.y === nextNode.position.y &&
+          areNodeDataEqual(prev.data as CustomNodeData, nextNode.data as CustomNodeData);
+        if (unchanged) return prev;
+        return {
+          ...nextNode,
+          ...(prev.measured !== undefined ? { measured: prev.measured } : {}),
+          ...(prev.width !== undefined ? { width: prev.width } : {}),
+          ...(prev.height !== undefined ? { height: prev.height } : {}),
+          ...(prev.selected !== undefined ? { selected: prev.selected } : {}),
+        };
+      });
+    });
+    setEdges((prevEdges) => {
+      const prevById = new Map(prevEdges.map((e) => [e.id, e]));
+      return initialNodesAndEdges.flowEdges.map((nextEdge) => {
+        const prev = prevById.get(nextEdge.id);
+        if (!prev) return nextEdge;
+        const unchanged =
+          prev.source === nextEdge.source &&
+          prev.target === nextEdge.target &&
+          prev.label === nextEdge.label &&
+          prev.animated === nextEdge.animated &&
+          prev.style?.stroke === nextEdge.style?.stroke &&
+          prev.style?.strokeDasharray === nextEdge.style?.strokeDasharray;
+        if (unchanged) return prev;
+        return {
+          ...nextEdge,
+          ...(prev.selected !== undefined ? { selected: prev.selected } : {}),
+        };
+      });
+    });
   }, [initialNodesAndEdges, setNodes, setEdges]);
 
   const onNodeDragStop = useCallback(
@@ -1079,7 +1197,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         onConnect={onConnect}
         onNodeClick={(_, node) => onSelectNode(node.id)}
         fitView
-        fitViewOptions={{ padding: 0.22 }}
+        fitViewOptions={FIT_VIEW_OPTIONS}
       >
         <Background color="#1e293b" gap={22} size={1.5} />
         <Controls className="!bg-slate-900 !border-slate-700 !rounded-lg" />

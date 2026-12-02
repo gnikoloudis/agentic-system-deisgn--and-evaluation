@@ -21,10 +21,15 @@ interface Props {
   onClose: () => void;
   onCreateAgent: (params: {
     subagent: SubagentSpec;
-    newOrUpdatedMcps: MCPServerSpec[];
+    newIndependentMcps: MCPServerSpec[];
     connectFromOrchestrator: boolean;
   }) => void;
 }
+
+type StagedMcpItem = {
+  spec: MCPServerSpec;
+  scope: "embedded" | "independent";
+};
 
 const slugifyAgentId = (raw: string) =>
   raw
@@ -59,7 +64,8 @@ export const CreateAgentModal: React.FC<Props> = ({
   const [connectFromOrchestrator, setConnectFromOrchestrator] = useState<boolean>(true);
 
   const [selectedExistingMcpIds, setSelectedExistingMcpIds] = useState<string[]>([]);
-  const [stagedMcps, setStagedMcps] = useState<MCPServerSpec[]>([]);
+  const [newMcpScope, setNewMcpScope] = useState<"embedded" | "independent">("embedded");
+  const [stagedMcps, setStagedMcps] = useState<StagedMcpItem[]>([]);
   const [mcpTab, setMcpTab] = useState<"catalog" | "form" | "json">("form");
   const [catalogFilter, setCatalogFilter] = useState<string>("");
 
@@ -97,6 +103,7 @@ export const CreateAgentModal: React.FC<Props> = ({
     setSystemPrompt("");
     setConnectFromOrchestrator(true);
     setSelectedExistingMcpIds([]);
+    setNewMcpScope("embedded");
     setStagedMcps([]);
     setMcpTab("form");
     setCatalogFilter("");
@@ -201,11 +208,27 @@ export const CreateAgentModal: React.FC<Props> = ({
     };
   };
 
-  const upsertStagedMcps = (incoming: MCPServerSpec[]) => {
+  const upsertStagedMcps = (
+    incoming: MCPServerSpec[],
+    scope: "embedded" | "independent" = newMcpScope
+  ) => {
     setStagedMcps((prev) => {
-      const map = new Map(prev.map((m) => [m.id, m]));
-      incoming.forEach((srv) => map.set(srv.id, srv));
+      const map = new Map(prev.map((entry) => [`${entry.scope}:${entry.spec.id}`, entry]));
+      incoming.forEach((srv) => map.set(`${scope}:${srv.id}`, { spec: srv, scope }));
       return Array.from(map.values());
+    });
+  };
+
+  const handleToggleStagedScope = (entry: StagedMcpItem) => {
+    const nextScope: "embedded" | "independent" =
+      entry.scope === "embedded" ? "independent" : "embedded";
+    setStagedMcps((prev) => {
+      const filtered = prev.filter(
+        (m) =>
+          !(m.scope === entry.scope && m.spec.id === entry.spec.id) &&
+          !(m.scope === nextScope && m.spec.id === entry.spec.id)
+      );
+      return [...filtered, { spec: entry.spec, scope: nextScope }];
     });
   };
 
@@ -220,7 +243,7 @@ export const CreateAgentModal: React.FC<Props> = ({
       setErrorMsg("Enter an Endpoint URL for remote sse/http MCP servers.");
       return;
     }
-    upsertStagedMcps([spec]);
+    upsertStagedMcps([spec], newMcpScope);
     setCustomId("");
     setCustomDesc("");
     setCustomArgsText("");
@@ -237,7 +260,7 @@ export const CreateAgentModal: React.FC<Props> = ({
         autoReplacePathPlaceholder: autoReplacePlaceholder,
       });
       const specs = parsed.map(({ _hasExplicitDescription, ...rest }) => rest);
-      upsertStagedMcps(specs);
+      upsertStagedMcps(specs, newMcpScope);
       setMcpJsonInput("");
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "Invalid MCP JSON");
@@ -256,11 +279,15 @@ export const CreateAgentModal: React.FC<Props> = ({
       headers: { ...(item.headers || {}) },
       env: { ...(item.env || {}) },
     };
-    const isAlreadyStaged = stagedMcps.some((m) => m.id === item.id);
-    if (isAlreadyStaged) {
-      setStagedMcps((prev) => prev.filter((m) => m.id !== item.id));
+    const isAlreadyStagedInScope = stagedMcps.some(
+      (m) => m.spec.id === item.id && m.scope === newMcpScope
+    );
+    if (isAlreadyStagedInScope) {
+      setStagedMcps((prev) =>
+        prev.filter((m) => !(m.spec.id === item.id && m.scope === newMcpScope))
+      );
     } else {
-      upsertStagedMcps([cleanSpec]);
+      upsertStagedMcps([cleanSpec], newMcpScope);
     }
   };
 
@@ -286,7 +313,7 @@ export const CreateAgentModal: React.FC<Props> = ({
       return;
     }
 
-    let finalStaged = [...stagedMcps];
+    let finalStaged: StagedMcpItem[] = [...stagedMcps];
     // Auto-stage pending Quick Form or JSON input if user filled it out without clicking Stage
     if (mcpTab === "form" && customId.trim()) {
       const pending = parseQuickFormMcp();
@@ -295,8 +322,8 @@ export const CreateAgentModal: React.FC<Props> = ({
           setErrorMsg("Enter an Endpoint URL for the custom remote MCP server.");
           return;
         }
-        const map = new Map(finalStaged.map((m) => [m.id, m]));
-        map.set(pending.id, pending);
+        const map = new Map(finalStaged.map((m) => [`${m.scope}:${m.spec.id}`, m]));
+        map.set(`${newMcpScope}:${pending.id}`, { spec: pending, scope: newMcpScope });
         finalStaged = Array.from(map.values());
       }
     } else if (mcpTab === "json" && mcpJsonInput.trim()) {
@@ -304,8 +331,10 @@ export const CreateAgentModal: React.FC<Props> = ({
         const parsed = parseMcpServersPayload(mcpJsonInput, {
           autoReplacePathPlaceholder: autoReplacePlaceholder,
         });
-        const map = new Map(finalStaged.map((m) => [m.id, m]));
-        parsed.forEach(({ _hasExplicitDescription, ...rest }) => map.set(rest.id, rest));
+        const map = new Map(finalStaged.map((m) => [`${m.scope}:${m.spec.id}`, m]));
+        parsed.forEach(({ _hasExplicitDescription, ...rest }) =>
+          map.set(`${newMcpScope}:${rest.id}`, { spec: rest, scope: newMcpScope })
+        );
         finalStaged = Array.from(map.values());
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : "Invalid MCP JSON");
@@ -313,8 +342,20 @@ export const CreateAgentModal: React.FC<Props> = ({
       }
     }
 
-    const allAssignedMcpIds = Array.from(
-      new Set([...selectedExistingMcpIds, ...finalStaged.map((m) => m.id)])
+    const embeddedMap = new Map<string, MCPServerSpec>();
+    const independentMap = new Map<string, MCPServerSpec>();
+    for (const item of finalStaged) {
+      if (item.scope === "embedded") {
+        embeddedMap.set(item.spec.id, item.spec);
+      } else {
+        independentMap.set(item.spec.id, item.spec);
+      }
+    }
+    const embeddedSpecs = Array.from(embeddedMap.values());
+    const newIndependentMcps = Array.from(independentMap.values());
+
+    const allAssignedIndependentIds = Array.from(
+      new Set([...selectedExistingMcpIds, ...newIndependentMcps.map((m) => m.id)])
     );
 
     const newSubagent: SubagentSpec = {
@@ -329,7 +370,8 @@ export const CreateAgentModal: React.FC<Props> = ({
         systemPrompt.trim() ||
         `You are ${cleanId} (${cleanName}). Execute your delegated responsibility cleanly and return a concise summary.`,
       tools,
-      mcp_servers: allAssignedMcpIds,
+      mcp_servers: allAssignedIndependentIds,
+      embedded_mcp_servers: embeddedSpecs,
       permissions: {
         allow_write: allowWrite,
         allow_shell: allowShell,
@@ -346,7 +388,7 @@ export const CreateAgentModal: React.FC<Props> = ({
 
     onCreateAgent({
       subagent: newSubagent,
-      newOrUpdatedMcps: finalStaged,
+      newIndependentMcps,
       connectFromOrchestrator,
     });
   };
@@ -584,11 +626,11 @@ export const CreateAgentModal: React.FC<Props> = ({
               2. MCP Server Configuration
             </div>
 
-            {/* Existing Blueprint MCPs */}
+            {/* Existing Blueprint Independent MCPs */}
             {(blueprint.mcp_servers || []).length > 0 && (
               <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
                 <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Existing Blueprint MCPs
+                  Existing Independent MCPs (Shared Canvas Nodes)
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {(blueprint.mcp_servers || []).map((srv) => {
@@ -623,8 +665,38 @@ export const CreateAgentModal: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Add / Pick MCP Tabs */}
+            {/* Add / Pick MCP Tabs with Scope Toggle */}
             <div className="p-3 rounded-xl bg-slate-950 border border-purple-800/50 space-y-2.5">
+              <div className="space-y-1">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-purple-300">
+                  Target MCP Scope for Added Servers
+                </div>
+                <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setNewMcpScope("embedded")}
+                    className={`py-1 px-2 rounded text-[10px] font-semibold cursor-pointer transition-colors ${
+                      newMcpScope === "embedded"
+                        ? "bg-purple-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Embedded (Private to this Agent)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewMcpScope("independent")}
+                    className={`py-1 px-2 rounded text-[10px] font-semibold cursor-pointer transition-colors ${
+                      newMcpScope === "independent"
+                        ? "bg-cyan-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Independent (Shared Canvas Node)
+                  </button>
+                </div>
+              </div>
+
               <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
                 <button
                   type="button"
@@ -674,7 +746,9 @@ export const CreateAgentModal: React.FC<Props> = ({
                   </div>
                   <div className="max-h-52 overflow-y-auto space-y-1">
                     {filteredCatalog.map((item) => {
-                      const staged = stagedMcps.some((m) => m.id === item.id);
+                      const staged = stagedMcps.some(
+                        (m) => m.spec.id === item.id && m.scope === newMcpScope
+                      );
                       return (
                         <button
                           key={item.id}
@@ -887,25 +961,51 @@ export const CreateAgentModal: React.FC<Props> = ({
             {/* Staged / Selected Summary */}
             <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1.5">
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Staged New / Updated MCPs ({stagedMcps.length})
+                Staged New MCPs ({stagedMcps.length})
               </div>
               {stagedMcps.length === 0 ? (
                 <div className="text-[10px] text-slate-500">
-                  No new MCPs staged yet (any fields left in Quick Form / JSON tab will also be staged on submit).
+                  No new MCPs staged yet (any fields left in Quick Form / JSON tab will also be staged with the active scope on submit).
                 </div>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {stagedMcps.map((m) => (
+                  {stagedMcps.map((entry) => (
                     <span
-                      key={m.id}
-                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-purple-950/80 border border-purple-500/60 text-purple-200 font-mono text-[10px]"
+                      key={`${entry.scope}:${entry.spec.id}`}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-mono text-[10px] ${
+                        entry.scope === "embedded"
+                          ? "bg-purple-950/80 border-purple-500/60 text-purple-200"
+                          : "bg-cyan-950/70 border-cyan-500/60 text-cyan-200"
+                      }`}
                     >
-                      {m.id}
-                      <span className="text-[9px] text-purple-300 uppercase">{m.transport}</span>
+                      {entry.spec.id}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleStagedScope(entry)}
+                        title="Click to toggle between Embedded (Private) and Independent (Shared)"
+                        className={`text-[9px] font-sans font-bold px-1 rounded cursor-pointer ${
+                          entry.scope === "embedded"
+                            ? "bg-purple-700/80 text-white hover:bg-purple-600"
+                            : "bg-cyan-700/80 text-white hover:bg-cyan-600"
+                        }`}
+                      >
+                        {entry.scope === "embedded" ? "Embedded" : "Independent"}
+                      </button>
+                      <span className="text-[9px] text-slate-300 uppercase">
+                        {entry.spec.transport}
+                      </span>
                       <button
                         type="button"
                         onClick={() =>
-                          setStagedMcps((prev) => prev.filter((x) => x.id !== m.id))
+                          setStagedMcps((prev) =>
+                            prev.filter(
+                              (x) =>
+                                !(
+                                  x.scope === entry.scope &&
+                                  x.spec.id === entry.spec.id
+                                )
+                            )
+                          )
                         }
                         className="text-slate-400 hover:text-rose-300 cursor-pointer"
                       >
