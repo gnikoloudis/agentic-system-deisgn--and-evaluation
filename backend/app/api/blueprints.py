@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException
 
 from app.compilers import compile_architecture, deploy_compiled_files
+from app.compilers.base import discover_and_inject_external_docs
 from app.config import ROOT_DIR, settings
 from app.db.database import save_run, utc_now_iso
 from app.db.storage import (
@@ -179,13 +180,6 @@ def api_export_to_directory(architecture_id: str, req: ExportToDirectoryRequest)
             docs_cand.resolve() if docs_cand.is_absolute() else (ROOT_DIR / docs_cand).resolve()
         )
 
-    discovered_docs: List[str] = []
-    if docs_path and docs_path.exists():
-        for doc_file in sorted(docs_path.rglob("*")):
-            if doc_file.is_file() and doc_file.suffix.lower() in (".md", ".txt", ".json", ".csv", ".yaml"):
-                if ".harness-eval" not in str(doc_file) and ".opencode" not in str(doc_file):
-                    discovered_docs.append(str(doc_file.resolve()).replace("\\", "/"))
-
     # Determine best matching benchmark task for evaluating this project folder
     chosen_task_id = req.task_id
     if not chosen_task_id or (chosen_task_id == "bugfix-auth-token" and not (target_path / "token_validator.py").exists()):
@@ -213,33 +207,11 @@ def api_export_to_directory(architecture_id: str, req: ExportToDirectoryRequest)
         workspace_dir=str(target_path),
     )
 
-    # Inject External Reference Documentation Manifest into root instruction files & subagent definitions
-    # so agents deployed in ANY workspace folder know the exact absolute paths of the external docs.
-    if docs_path and docs_path.exists() and discovered_docs:
-        docs_root_posix = str(docs_path).replace("\\", "/")
-        manifest_lines = [
-            "",
-            "---",
-            "## 7. External Reference Documentation Directory (Authorized Read Access)",
-            f"- **External Documentation Root Path**: `{docs_root_posix}`",
-            "- **Access Rule**: All agents and subagents have `external_directory: allow` and `read: allow` permissions to read every file in this external folder.",
-            "- **Discovered Reference Documents**:",
-        ]
-        for dp in discovered_docs[:40]:
-            manifest_lines.append(f"  - `{dp}`")
-        manifest_block = "\n".join(manifest_lines) + "\n"
-
-        for cf in compilation.files:
-            if cf.relative_path in (
-                "AGENTS.md",
-                "CLAUDE.md",
-                "GEMINI.md",
-                ".agent/rules/orchestrator.md",
-                ".agents/rules/orchestrator.md",
-            ) or cf.relative_path.startswith(
-                (".opencode/agent/", ".claude/agents/", ".agent/agents/", ".agents/agents/")
-            ):
-                cf.content = cf.content.rstrip() + "\n" + manifest_block
+    discovered_docs = (
+        discover_and_inject_external_docs(compilation, docs_path)
+        if (docs_path and docs_path.exists())
+        else []
+    )
 
     deploy_compiled_files(compilation, target_path)
 

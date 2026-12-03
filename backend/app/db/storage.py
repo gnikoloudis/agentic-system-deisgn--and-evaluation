@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import tempfile
 from typing import List, Optional, Tuple
 import yaml
 
 from app.config import BLUEPRINTS_DIR, TASKS_DIR, ensure_directories
-from app.schemas.blueprint import AgentArchitecture
+from app.schemas.blueprint import AgentArchitecture, validate_safe_slug_id
 from app.schemas.task import TaskSpec
 from app.utils.unicode import (
     read_text_sanitized,
@@ -15,6 +17,42 @@ from app.utils.unicode import (
     sanitize_unicode_data,
     yaml_safe_load_sanitized,
 )
+
+
+def _resolve_safe_yaml_path(base_dir: Path, raw_id: str, kind: str) -> Path:
+    """Resolve `<base_dir>/<clean_id>.yaml` safely, rejecting traversal or invalid slug IDs."""
+    clean_id = validate_safe_slug_id(raw_id, kind=kind)
+    base_resolved = base_dir.resolve()
+    candidate = (base_dir / f"{clean_id}.yaml").resolve()
+    if candidate.parent != base_resolved:
+        raise ValueError(f"Unsafe {kind} path resolved outside storage directory for {raw_id!r}.")
+    return candidate
+
+
+def _atomic_write_text(target_path: Path, content: str) -> None:
+    """Write text atomically via a temporary file in the same directory and `os.replace`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_path.parent,
+            prefix=f".{target_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_name = tmp_file.name
+            tmp_file.write(content)
+            tmp_file.flush()
+        os.replace(tmp_name, target_path)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
 
 
 def blueprint_to_yaml(blueprint: AgentArchitecture) -> str:
@@ -41,7 +79,11 @@ def list_blueprints() -> List[AgentArchitecture]:
 
 def get_blueprint(architecture_id: str) -> Optional[Tuple[AgentArchitecture, str, Path]]:
     ensure_directories()
-    direct_path = BLUEPRINTS_DIR / f"{architecture_id}.yaml"
+    try:
+        direct_path = _resolve_safe_yaml_path(BLUEPRINTS_DIR, architecture_id, "blueprint")
+    except ValueError:
+        return None
+    clean_id = direct_path.stem
     if direct_path.exists():
         raw = read_text_sanitized(direct_path)
         return yaml_to_blueprint(raw), raw, direct_path
@@ -49,7 +91,7 @@ def get_blueprint(architecture_id: str) -> Optional[Tuple[AgentArchitecture, str
         try:
             raw = read_text_sanitized(path)
             bp = yaml_to_blueprint(raw)
-            if bp.metadata.id == architecture_id:
+            if bp.metadata.id == clean_id:
                 return bp, raw, path
         except Exception:
             continue
@@ -61,17 +103,18 @@ def save_blueprint(blueprint: AgentArchitecture, raw_yaml_override: Optional[str
     if raw_yaml_override is not None:
         clean_override = sanitize_surrogates(raw_yaml_override)
         blueprint = yaml_to_blueprint(clean_override)
-        blueprint.normalize_topology_edges()
-        yaml_str = blueprint_to_yaml(blueprint)
-    else:
-        blueprint.normalize_topology_edges()
-        yaml_str = blueprint_to_yaml(blueprint)
-    target_path = BLUEPRINTS_DIR / f"{blueprint.metadata.id}.yaml"
-    target_path.write_text(sanitize_surrogates(yaml_str), encoding="utf-8")
+    blueprint.normalize_topology_edges()
+    yaml_str = blueprint_to_yaml(blueprint)
+    target_path = _resolve_safe_yaml_path(BLUEPRINTS_DIR, blueprint.metadata.id, "blueprint")
+    _atomic_write_text(target_path, sanitize_surrogates(yaml_str))
     return blueprint, yaml_str, target_path
 
 
 def delete_blueprint(architecture_id: str) -> bool:
+    try:
+        _resolve_safe_yaml_path(BLUEPRINTS_DIR, architecture_id, "blueprint")
+    except ValueError:
+        return False
     found = get_blueprint(architecture_id)
     if not found:
         return False
@@ -104,7 +147,11 @@ def list_tasks() -> List[TaskSpec]:
 
 def get_task(task_id: str) -> Optional[Tuple[TaskSpec, str, Path]]:
     ensure_directories()
-    direct_path = TASKS_DIR / f"{task_id}.yaml"
+    try:
+        direct_path = _resolve_safe_yaml_path(TASKS_DIR, task_id, "task")
+    except ValueError:
+        return None
+    clean_id = direct_path.stem
     if direct_path.exists():
         raw = read_text_sanitized(direct_path)
         return yaml_to_task(raw), raw, direct_path
@@ -112,7 +159,7 @@ def get_task(task_id: str) -> Optional[Tuple[TaskSpec, str, Path]]:
         try:
             raw = read_text_sanitized(path)
             t = yaml_to_task(raw)
-            if t.id == task_id:
+            if t.id == clean_id:
                 return t, raw, path
         except Exception:
             continue
@@ -127,12 +174,16 @@ def save_task(task: TaskSpec, raw_yaml_override: Optional[str] = None) -> Tuple[
         yaml_str = clean_override
     else:
         yaml_str = task_to_yaml(task)
-    target_path = TASKS_DIR / f"{task.id}.yaml"
-    target_path.write_text(sanitize_surrogates(yaml_str), encoding="utf-8")
+    target_path = _resolve_safe_yaml_path(TASKS_DIR, task.id, "task")
+    _atomic_write_text(target_path, sanitize_surrogates(yaml_str))
     return task, yaml_str, target_path
 
 
 def delete_task(task_id: str) -> bool:
+    try:
+        _resolve_safe_yaml_path(TASKS_DIR, task_id, "task")
+    except ValueError:
+        return False
     found = get_task(task_id)
     if not found:
         return False

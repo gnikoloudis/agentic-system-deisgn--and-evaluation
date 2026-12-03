@@ -8,26 +8,33 @@ Supports dual mode: direct Python engine (default) or HTTP proxy via HARNESSFORG
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
+from pydantic import ValidationError
 import yaml
 from mcp.server.fastmcp import FastMCP
 
 from app.compilers import compile_architecture, deploy_compiled_files
-from app.compilers.base import resolve_compiled_mcp_registry
+from app.compilers.base import (
+    DEFAULT_MODEL_TIER_MAP,
+    discover_and_inject_external_docs,
+    resolve_compiled_mcp_registry,
+)
 from app.config import BLUEPRINTS_DIR, ROOT_DIR, TASKS_DIR, ensure_directories, settings
 from app.db.database import get_run, init_db
 from app.db.storage import (
     blueprint_to_yaml,
-    get_blueprint,
+    delete_blueprint as _storage_delete_blueprint,
+    get_blueprint as _storage_get_blueprint,
     get_task,
     list_blueprints,
     list_tasks,
-    save_blueprint,
+    save_blueprint as _storage_save_blueprint,
     save_task,
     yaml_to_blueprint,
     yaml_to_task,
@@ -42,25 +49,34 @@ from app.runner.executor import start_execution_run
 from app.schemas.blueprint import (
     AgentArchitecture,
     BlueprintMetadata,
+    CommandSpec,
     HarnessType,
+    HookSpec,
     MCPServerSpec,
     NodePosition,
     OrchestratorSpec,
+    RoleSpec,
+    SkillSpec,
     SubagentSpec,
     TopologyEdge,
     TopologySpec,
     VisualLayout,
+    validate_safe_slug_id,
 )
 from app.schemas.evaluation import RunMode
 from app.schemas.task import RubricDimension, TaskSpec, VerificationCheck
-from app.utils.unicode import json_loads_sanitized
+from app.utils.unicode import json_loads_sanitized, sanitize_unicode_data, yaml_safe_load_sanitized
 
 # Initialize FastMCP Server
 mcp_server = FastMCP(
     "harnessforge",
     instructions=(
-        "HarnessForge MCP Server: Design, compile, deploy, benchmark, and evaluate multi-agent architectures "
-        "for Claude Code, Antigravity, and OpenCode with native MCP integration."
+        "HarnessForge MCP Server: Author, save, patch, delete, compile, deploy, benchmark, and evaluate "
+        "multi-agent architectures for Claude Code, Antigravity, and OpenCode with native MCP integration. "
+        "Tools include `save_blueprint`, `update_blueprint`, `delete_blueprint`, `validate_and_save_blueprint`, "
+        "custom-architecture `describe_and_build_system` (supporting custom orchestrator, subagents, roles, skills, "
+        "commands, hooks, edges, independent & embedded MCPs with save=True persistence by default), and "
+        "`compile_and_deploy_system` (supporting blueprint_id or inline YAML/spec plus external_docs_dir)."
     ),
 )
 
@@ -295,6 +311,339 @@ def _place_independent_mcp_layout_node(
         )
 
 
+def _format_validation_errors(exc: Exception) -> List[Dict[str, Any]]:
+    if isinstance(exc, ValidationError):
+        return [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "")),
+                "type": str(err.get("type", "")),
+            }
+            for err in exc.errors()
+        ]
+    return [{"loc": [], "msg": str(exc), "type": type(exc).__name__}]
+
+
+def _parse_json_or_obj(
+    raw: Any,
+    param_name: str,
+    expected_types: tuple[type, ...],
+) -> Any:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json_loads_sanitized(stripped)
+        except Exception as exc:
+            raise ValueError(f"Invalid {param_name}: {exc}") from exc
+    else:
+        parsed = sanitize_unicode_data(raw)
+    if not isinstance(parsed, expected_types):
+        expected_names = " or ".join(t.__name__ for t in expected_types)
+        raise ValueError(f"{param_name} must decode to {expected_names}.")
+    return parsed
+
+
+def _deep_merge_dicts(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, val in patch.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def _ensure_visual_layout(
+    bp: AgentArchitecture,
+    existing_layout: Optional[VisualLayout] = None,
+    preserve_existing: bool = True,
+    prune_stale: bool = False,
+    auto_populate: bool = True,
+) -> None:
+    """Preserve/prune/auto-populate visual_layout.nodes for top-level blueprint nodes (NEVER embedded MCPs)."""
+    orch_id = bp.orchestrator.id
+    sa_ids = {sa.id for sa in bp.subagents}
+    sk_ids = {sk.id for sk in bp.skills}
+    hk_ids = {hk.id for hk in bp.hooks}
+    indep_mcp_ids = {srv.id for srv in bp.mcp_servers}
+    non_mcp_ids = {orch_id} | sa_ids | sk_ids | hk_ids
+
+    valid_keys: set[str] = {
+        orch_id,
+        f"orchestrator:{orch_id}",
+        *sa_ids,
+        *(f"subagent:{sid}" for sid in sa_ids),
+        *sk_ids,
+        *(f"skill:{sid}" for sid in sk_ids),
+        *hk_ids,
+        *(f"hook:{hid}" for hid in hk_ids),
+        *(f"mcp:{mid}" for mid in indep_mcp_ids),
+        *(mid for mid in indep_mcp_ids if mid not in non_mcp_ids),
+    }
+
+    if preserve_existing and not bp.visual_layout.nodes and existing_layout and existing_layout.nodes:
+        for key, pos in existing_layout.nodes.items():
+            if key in valid_keys:
+                bp.visual_layout.nodes[key] = pos.model_copy()
+
+    if prune_stale:
+        for stale_key in [k for k in list(bp.visual_layout.nodes.keys()) if k not in valid_keys]:
+            bp.visual_layout.nodes.pop(stale_key, None)
+
+    if not auto_populate:
+        return
+
+    nodes = bp.visual_layout.nodes
+    if orch_id not in nodes and f"orchestrator:{orch_id}" not in nodes:
+        nodes[orch_id] = NodePosition(x=380.0, y=40.0)
+
+    for idx, sa in enumerate(bp.subagents):
+        if sa.id not in nodes and f"subagent:{sa.id}" not in nodes:
+            nodes[sa.id] = NodePosition(x=100.0 + idx * 290.0, y=260.0)
+
+    for idx, sk in enumerate(bp.skills):
+        prefixed = f"skill:{sk.id}"
+        has_unprefixed = sk.id in nodes and sk.id not in ({orch_id} | sa_ids)
+        if prefixed not in nodes and not has_unprefixed:
+            key = prefixed if sk.id in ({orch_id} | sa_ids) else sk.id
+            nodes[key] = NodePosition(x=100.0 + idx * 260.0, y=480.0)
+
+    for idx, hk in enumerate(bp.hooks):
+        prefixed = f"hook:{hk.id}"
+        has_unprefixed = hk.id in nodes and hk.id not in ({orch_id} | sa_ids | sk_ids)
+        if prefixed not in nodes and not has_unprefixed:
+            key = prefixed if hk.id in ({orch_id} | sa_ids | sk_ids) else hk.id
+            nodes[key] = NodePosition(x=680.0 + idx * 260.0, y=40.0)
+
+    for idx, srv in enumerate(bp.mcp_servers):
+        prefixed = f"mcp:{srv.id}"
+        has_unprefixed = srv.id in nodes and srv.id not in non_mcp_ids
+        if prefixed not in nodes and not has_unprefixed:
+            key = prefixed if srv.id in non_mcp_ids else srv.id
+            nodes[key] = NodePosition(x=680.0, y=300.0 + idx * 140.0)
+
+
+def _collect_blueprint_warnings(
+    bp: AgentArchitecture,
+    raw_edges: Optional[List[Any]] = None,
+) -> List[str]:
+    """Collect non-blocking authoring warnings (unresolved MCP refs, dangling role_ids, unknown targets, pruned edges)."""
+    warnings: List[str] = []
+    agent_ids = {bp.orchestrator.id} | {sa.id for sa in bp.subagents}
+    role_ids = {r.id for r in bp.roles}
+    skill_ids = {sk.id for sk in bp.skills}
+    top_mcp_ids = {srv.id for srv in bp.mcp_servers}
+
+    for ag in [bp.orchestrator, *bp.subagents]:
+        for mid in ag.mcp_servers:
+            if mid not in top_mcp_ids:
+                warnings.append(
+                    f"Agent '{ag.id}' references unresolved independent MCP server '{mid}' not defined in top-level mcp_servers."
+                )
+
+    for sa in bp.subagents:
+        if sa.role_id and sa.role_id not in role_ids:
+            warnings.append(
+                f"Subagent '{sa.id}' references role_id '{sa.role_id}' which is not defined in blueprint roles."
+            )
+
+    if bp.topology.entry_node not in agent_ids:
+        warnings.append(
+            f"Topology entry_node '{bp.topology.entry_node}' is not a known agent id."
+        )
+
+    for cmd in bp.commands:
+        if cmd.agent and cmd.agent.strip() and cmd.agent.strip() not in agent_ids:
+            warnings.append(f"Command '/{cmd.id}' targets unknown agent '{cmd.agent}'.")
+
+    for hk in bp.hooks:
+        tgt = (hk.target_agent or "").strip()
+        if tgt and tgt != "*" and tgt not in agent_ids:
+            warnings.append(f"Hook '{hk.id}' targets unknown agent '{hk.target_agent}'.")
+
+    if raw_edges:
+        kept_ids = {e.id for e in bp.topology.edges}
+        for idx, raw_e in enumerate(raw_edges):
+            if isinstance(raw_e, TopologyEdge):
+                eid, src, tgt = raw_e.id, raw_e.source, raw_e.target
+            elif isinstance(raw_e, dict):
+                eid = str(raw_e.get("id") or f"edge_{idx}")
+                src = str(raw_e.get("source") or "")
+                tgt = str(raw_e.get("target") or "")
+            else:
+                continue
+            valid_agent_edge = src in agent_ids and tgt in agent_ids and src != tgt
+            valid_skill_edge = (src in agent_ids and tgt in skill_ids) or (src in skill_ids and tgt in agent_ids)
+            if (eid not in kept_ids) or (not valid_agent_edge and not valid_skill_edge):
+                warnings.append(
+                    f"Topology edge '{eid}' ({src} -> {tgt}) was pruned or deduplicated during normalization."
+                )
+
+    return warnings
+
+
+def _extract_raw_edges_from_dict(data: Dict[str, Any]) -> Optional[List[Any]]:
+    topo = data.get("topology")
+    if isinstance(topo, dict) and isinstance(topo.get("edges"), list):
+        return list(topo["edges"])
+    return None
+
+
+def _build_blueprint_response_payload(
+    bp: AgentArchitecture,
+    clean_yaml: str,
+    action: str,
+    file_path: Optional[Path] = None,
+    warnings: Optional[List[str]] = None,
+    saved: Optional[bool] = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "status": "success",
+        "action": action,
+        "blueprint_id": bp.metadata.id,
+        "name": bp.metadata.name,
+        "version": bp.metadata.version,
+        "file_path": str(file_path) if file_path is not None else None,
+        "orchestrator_id": bp.orchestrator.id,
+        "subagents": [sa.id for sa in bp.subagents],
+        "roles": [r.id for r in bp.roles],
+        "skills": [s.id for s in bp.skills],
+        "commands": [c.id for c in bp.commands],
+        "hooks": [h.id for h in bp.hooks],
+        "subagents_count": len(bp.subagents),
+        "warnings": warnings if warnings is not None else [],
+        "yaml": clean_yaml,
+        **_summarize_blueprint_mcps(bp),
+    }
+    if saved is not None:
+        payload["saved"] = saved
+    return payload
+
+
+def _save_blueprint_impl(
+    blueprint_yaml: str = "",
+    blueprint_spec: Optional[Union[Dict[str, Any], str]] = None,
+    blueprint_id: str = "",
+    overwrite: bool = True,
+    previous_id: str = "",
+    preserve_layout: bool = True,
+    auto_layout: bool = True,
+) -> str:
+    _ensure_backend_ready()
+    has_yaml = isinstance(blueprint_yaml, str) and bool(blueprint_yaml.strip())
+    has_spec = blueprint_spec is not None and not (isinstance(blueprint_spec, str) and not blueprint_spec.strip())
+
+    if has_yaml and has_spec:
+        msg = "Provide either blueprint_yaml or blueprint_spec, not both."
+        return json.dumps({"status": "error", "message": msg, "errors": [{"loc": [], "msg": msg, "type": "ValueError"}]})
+    if not has_yaml and not has_spec:
+        msg = "Either blueprint_yaml or blueprint_spec must be provided."
+        return json.dumps({"status": "error", "message": msg, "errors": [{"loc": [], "msg": msg, "type": "ValueError"}]})
+
+    if has_yaml:
+        try:
+            parsed = yaml_safe_load_sanitized(blueprint_yaml)
+        except Exception as exc:
+            return json.dumps({"status": "error", "message": f"Invalid YAML: {exc}", "errors": _format_validation_errors(exc)})
+        if not isinstance(parsed, dict):
+            msg = "blueprint_yaml must decode to a YAML mapping/object."
+            return json.dumps({"status": "error", "message": msg, "errors": [{"loc": [], "msg": msg, "type": "ValueError"}]})
+        data = copy.deepcopy(parsed)
+    else:
+        try:
+            parsed_spec = _parse_json_or_obj(blueprint_spec, "blueprint_spec", (dict,))
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+        data = copy.deepcopy(parsed_spec)
+
+    raw_edges = _extract_raw_edges_from_dict(data)
+
+    clean_prev_id = ""
+    if previous_id != "":
+        try:
+            clean_prev_id = validate_safe_slug_id(previous_id, "blueprint")
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+
+    if blueprint_id != "":
+        try:
+            clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+
+        raw_meta = data.get("metadata")
+        if raw_meta is None:
+            data["metadata"] = {"id": clean_bp_id, "name": clean_bp_id.replace("-", " ").title()}
+        elif not isinstance(raw_meta, dict):
+            msg = "metadata must be an object."
+            return json.dumps({"status": "error", "message": msg, "errors": [{"loc": ["metadata"], "msg": msg, "type": "type_error"}]})
+        else:
+            meta_copy = dict(raw_meta)
+            meta_id = meta_copy.get("id")
+            if meta_id is None or (isinstance(meta_id, str) and not meta_id.strip()):
+                meta_copy["id"] = clean_bp_id
+                data["metadata"] = meta_copy
+            elif str(meta_id).strip() != clean_bp_id:
+                msg = f"blueprint_id '{clean_bp_id}' does not match metadata.id '{meta_id}'."
+                return json.dumps({
+                    "status": "error",
+                    "message": msg,
+                    "errors": [{"loc": ["metadata", "id"], "msg": msg, "type": "value_mismatch"}],
+                })
+
+    try:
+        bp = AgentArchitecture.model_validate(data)
+    except (ValidationError, ValueError) as exc:
+        return json.dumps({
+            "status": "error",
+            "message": f"Schema validation failed: {exc}",
+            "errors": _format_validation_errors(exc),
+        })
+
+    existing = _storage_get_blueprint(bp.metadata.id)
+    if existing is not None and not overwrite:
+        msg = f"Blueprint `{bp.metadata.id}` already exists and overwrite=False."
+        return json.dumps({
+            "status": "error",
+            "code": "already_exists",
+            "message": msg,
+            "errors": [{"loc": ["metadata", "id"], "msg": msg, "type": "already_exists"}],
+        })
+
+    existing_layout: Optional[VisualLayout] = existing[0].visual_layout if existing else None
+    if existing_layout is None and clean_prev_id:
+        prev_found = _storage_get_blueprint(clean_prev_id)
+        if prev_found:
+            existing_layout = prev_found[0].visual_layout
+
+    _ensure_visual_layout(
+        bp,
+        existing_layout=existing_layout,
+        preserve_existing=preserve_layout,
+        prune_stale=False,
+        auto_populate=auto_layout,
+    )
+    bp.normalize_topology_edges()
+    warnings = _collect_blueprint_warnings(bp, raw_edges)
+    saved_bp, clean_yaml, target_path = _storage_save_blueprint(bp)
+
+    if clean_prev_id and clean_prev_id != saved_bp.metadata.id:
+        _storage_delete_blueprint(clean_prev_id)
+
+    payload = _build_blueprint_response_payload(
+        saved_bp,
+        clean_yaml=clean_yaml,
+        action="updated" if existing else "created",
+        file_path=target_path,
+        warnings=warnings,
+    )
+    return json.dumps(payload, indent=2)
+
+
 @mcp_server.tool()
 def list_mcp_catalog(workspace_dir: str = "") -> str:
     """List all available MCP server presets and host-detected MCP servers.
@@ -370,139 +719,385 @@ def inspect_blueprint(blueprint_id: str) -> str:
         blueprint_id: Blueprint ID (e.g. 'technical-business-analyst').
 
     Returns:
-        Raw YAML representation and metadata of the blueprint.
+        Raw YAML representation, parsed blueprint schema, and metadata of the blueprint.
     """
     _ensure_backend_ready()
-    found = get_blueprint(blueprint_id)
+    try:
+        clean_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "error": str(exc), "message": str(exc)})
+    found = _storage_get_blueprint(clean_id)
     if not found:
-        return json.dumps({"error": f"Blueprint `{blueprint_id}` not found."})
+        msg = f"Blueprint `{clean_id}` not found."
+        return json.dumps({"status": "error", "error": msg, "message": msg})
     bp, raw_yaml, path = found
     return json.dumps(
         {
+            "status": "success",
             "id": bp.metadata.id,
             "name": bp.metadata.name,
+            "version": bp.metadata.version,
+            "description": bp.metadata.description,
             "file_path": str(path),
             "yaml": raw_yaml,
             "orchestrator": bp.orchestrator.id,
             "subagents": [sa.id for sa in bp.subagents],
+            "roles": [r.id for r in bp.roles],
+            "skills": [s.id for s in bp.skills],
+            "commands": [c.id for c in bp.commands],
+            "hooks": [h.id for h in bp.hooks],
+            "topology": bp.topology.model_dump(mode="json"),
+            "blueprint": bp.model_dump(mode="json"),
             **_summarize_blueprint_mcps(bp),
         },
         indent=2,
     )
 
 
+def _resolve_independent_mcps_payload(
+    raw_indep: Any,
+    param_name: str,
+    resolved_by_id: Dict[str, MCPServerSpec],
+    requested_mcps: List[str],
+    explicit_assigned_agents: Dict[str, List[str]],
+) -> None:
+    indep_items: List[tuple[str, Any, Optional[List[str]]]] = []
+    if isinstance(raw_indep, dict):
+        if isinstance(raw_indep.get("mcpServers"), dict):
+            for k, v in raw_indep["mcpServers"].items():
+                assigned = v.get("assigned_agents") if isinstance(v, dict) else None
+                indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
+        elif isinstance(raw_indep.get("mcp"), dict):
+            for k, v in raw_indep["mcp"].items():
+                assigned = v.get("assigned_agents") if isinstance(v, dict) else None
+                indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
+        elif "id" in raw_indep or any(k in raw_indep for k in _MCP_CONFIG_KEYS):
+            assigned = raw_indep.get("assigned_agents")
+            indep_items.append(
+                (
+                    str(raw_indep.get("id") or "").strip(),
+                    raw_indep,
+                    assigned if isinstance(assigned, list) else None,
+                )
+            )
+        else:
+            for k, v in raw_indep.items():
+                assigned = v.get("assigned_agents") if isinstance(v, dict) else None
+                indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
+    elif isinstance(raw_indep, list):
+        for item in raw_indep:
+            if isinstance(item, dict) and isinstance(item.get("mcpServers"), dict):
+                for k, v in item["mcpServers"].items():
+                    assigned = v.get("assigned_agents") if isinstance(v, dict) else None
+                    indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
+            elif isinstance(item, dict) and isinstance(item.get("mcp"), dict):
+                for k, v in item["mcp"].items():
+                    assigned = v.get("assigned_agents") if isinstance(v, dict) else None
+                    indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
+            elif isinstance(item, dict):
+                assigned = item.get("assigned_agents")
+                indep_items.append(
+                    (
+                        str(item.get("id") or "").strip(),
+                        item,
+                        assigned if isinstance(assigned, list) else None,
+                    )
+                )
+            else:
+                indep_items.append(("", item, None))
+    else:
+        raise ValueError(f"{param_name} must be a JSON list or object.")
+
+    for fb_id, entry_obj, assigned in indep_items:
+        spec = _resolve_mcp_entry(entry_obj, fallback_id=fb_id)
+        resolved_by_id[spec.id] = spec
+        if spec.id not in requested_mcps:
+            requested_mcps.append(spec.id)
+        if assigned is not None:
+            explicit_assigned_agents[spec.id] = [str(a).strip() for a in assigned if str(a).strip()]
+
+
+def _parse_embedded_mcps_payload(raw_emb: Any) -> tuple[List[tuple[str, str, Any]], set[str]]:
+    """Parse embedded_mcp_servers_json into `(agent_key, fallback_mcp_id, raw_spec)` entries + seen agent keys."""
+    emb_pairs: List[tuple[str, str, Any]] = []
+    seen_agents: set[str] = set()
+
+    def _consume_list_item(item: Any) -> None:
+        if not isinstance(item, dict):
+            raise ValueError("Each item in embedded_mcp_servers_json list must be an object.")
+        ag_key = str(item.get("agent_id") or item.get("owner_agent_id") or "").strip()
+        if not ag_key:
+            raise ValueError("Each item in embedded_mcp_servers_json list must specify 'agent_id'.")
+        seen_agents.add(ag_key)
+        if "embedded_mcp_servers" in item or "mcp_servers" in item:
+            nested = item["embedded_mcp_servers"] if "embedded_mcp_servers" in item else item["mcp_servers"]
+            if not isinstance(nested, list):
+                raise ValueError(f"Embedded MCP list for agent '{ag_key}' must be a JSON array.")
+            for sub_it in nested:
+                if isinstance(sub_it, dict) and isinstance(sub_it.get("mcpServers"), dict):
+                    for mk, mv in sub_it["mcpServers"].items():
+                        emb_pairs.append((ag_key, str(mk).strip(), mv))
+                elif isinstance(sub_it, dict) and isinstance(sub_it.get("mcp"), dict):
+                    for mk, mv in sub_it["mcp"].items():
+                        emb_pairs.append((ag_key, str(mk).strip(), mv))
+                else:
+                    emb_pairs.append((ag_key, "", sub_it))
+        elif "mcp_server" in item:
+            emb_pairs.append((ag_key, "", item["mcp_server"]))
+        elif "config" in item and isinstance(item["config"], dict):
+            cfg_copy = dict(item["config"])
+            fb_id = str(cfg_copy.get("id") or item.get("id") or item.get("mcp_id") or "").strip()
+            if "id" not in cfg_copy and fb_id:
+                cfg_copy["id"] = fb_id
+            emb_pairs.append((ag_key, fb_id, cfg_copy))
+        elif isinstance(item.get("mcpServers"), dict):
+            for mk, mv in item["mcpServers"].items():
+                emb_pairs.append((ag_key, str(mk).strip(), mv))
+        elif isinstance(item.get("mcp"), dict):
+            for mk, mv in item["mcp"].items():
+                emb_pairs.append((ag_key, str(mk).strip(), mv))
+        else:
+            cleaned_item = {k: v for k, v in item.items() if k not in ("agent_id", "owner_agent_id")}
+            fb_id = str(cleaned_item.get("id") or item.get("mcp_id") or "").strip()
+            if "id" not in cleaned_item and fb_id:
+                cleaned_item["id"] = fb_id
+            emb_pairs.append((ag_key, fb_id, cleaned_item))
+
+    if isinstance(raw_emb, dict):
+        if "agent_id" in raw_emb or "owner_agent_id" in raw_emb:
+            _consume_list_item(raw_emb)
+        else:
+            for raw_ag_key, val in raw_emb.items():
+                ag_key = str(raw_ag_key).strip()
+                if not ag_key:
+                    raise ValueError("Agent key in embedded_mcp_servers_json cannot be empty.")
+                seen_agents.add(ag_key)
+                if isinstance(val, list):
+                    for it in val:
+                        if isinstance(it, dict) and isinstance(it.get("mcpServers"), dict):
+                            for mk, mv in it["mcpServers"].items():
+                                emb_pairs.append((ag_key, str(mk).strip(), mv))
+                        elif isinstance(it, dict) and isinstance(it.get("mcp"), dict):
+                            for mk, mv in it["mcp"].items():
+                                emb_pairs.append((ag_key, str(mk).strip(), mv))
+                        else:
+                            emb_pairs.append((ag_key, "", it))
+                elif isinstance(val, dict):
+                    if isinstance(val.get("mcpServers"), dict):
+                        for mk, mv in val["mcpServers"].items():
+                            emb_pairs.append((ag_key, str(mk).strip(), mv))
+                    elif isinstance(val.get("mcp"), dict):
+                        for mk, mv in val["mcp"].items():
+                            emb_pairs.append((ag_key, str(mk).strip(), mv))
+                    elif "id" in val or any(k in val for k in _MCP_CONFIG_KEYS):
+                        emb_pairs.append((ag_key, "", val))
+                    else:
+                        for mk, mv in val.items():
+                            emb_pairs.append((ag_key, str(mk).strip(), mv))
+                else:
+                    emb_pairs.append((ag_key, "", val))
+    elif isinstance(raw_emb, list):
+        for item in raw_emb:
+            _consume_list_item(item)
+    else:
+        raise ValueError("embedded_mcp_servers_json must be a JSON object or list.")
+
+    return emb_pairs, seen_agents
+
+
 @mcp_server.tool()
 def describe_and_build_system(
-    description: str,
+    description: str = "",
     target_harness: str = "antigravity",
     topology_pattern: str = "generator-verifier-loop",
     mcp_servers: str = "",
     system_id: str = "",
     system_name: str = "",
-    embedded_mcp_servers_json: str = "",
-    independent_mcp_servers_json: str = "",
+    embedded_mcp_servers_json: Union[str, Dict[str, Any], List[Any]] = "",
+    independent_mcp_servers_json: Union[str, Dict[str, Any], List[Any]] = "",
+    mcp_configs_json: Union[str, Dict[str, Any], List[Any]] = "",
+    mcp_server_ids: str = "",
+    orchestrator_id: str = "",
+    orchestrator_json: Union[Dict[str, Any], str] = "",
+    subagents_json: Union[List[Dict[str, Any]], str] = "",
+    roles_json: Union[List[Dict[str, Any]], str] = "",
+    skills_json: Union[List[Dict[str, Any]], str] = "",
+    commands_json: Union[List[Dict[str, Any]], str] = "",
+    hooks_json: Union[List[Dict[str, Any]], str] = "",
+    edges_json: Union[List[Dict[str, Any]], str] = "",
+    topology_json: Union[Dict[str, Any], str] = "",
+    blueprint_spec_json: Union[Dict[str, Any], str] = "",
+    enforcement_mode: str = "dual",
+    version: str = "1.0.0",
+    tags_json: Union[List[str], str] = "",
+    visual_layout_json: Union[Dict[str, Any], str] = "",
+    save: bool = True,
 ) -> str:
-    """Describe an agentic system in natural language and automatically build a valid HarnessForge architecture blueprint.
+    """Design and build a HarnessForge AgentArchitecture blueprint from a description or full custom specification.
 
-    Wires up requested independent (shared) and per-agent embedded MCP servers, configures subagents,
-    assigns permissions with least privilege, and constructs topology transitions.
+    Supports both natural-language template scaffolding and full custom multi-agent systems (custom orchestrator,
+    subagents, roles, skills, commands, hooks, topology edges, and independent/embedded MCP servers). By default
+    (`save=True`), persists the validated blueprint directly to disk so it can be immediately inspected or compiled.
 
     Args:
         description: Plain-English description of the multi-agent system, its purpose, roles, and workflow.
         target_harness: Primary target harness ('antigravity', 'claude_code', or 'opencode').
-        topology_pattern: Workflow pattern ('generator-verifier-loop', 'sequential-pipeline', 'parallel-swarm', 'solo').
-        mcp_servers: Comma-separated list of independent MCP server IDs needed by the system (e.g. 'code-graph, sqlite, yahoofinance').
-        system_id: Optional slug ID for the architecture. If empty, derived from description/name.
+        topology_pattern: Workflow pattern ('generator-verifier-loop', 'sequential-pipeline', 'parallel-swarm', 'router-dispatcher', 'hierarchical-custom', 'solo').
+        mcp_servers: Comma-separated list of independent MCP server IDs (e.g. 'code-graph, sqlite, yahoofinance').
+        system_id: Optional safe slug ID for the architecture. If empty, derived from description/spec.
         system_name: Optional human-readable name for the architecture.
-        embedded_mcp_servers_json: Optional JSON dict {agent_id: [...]} (supports 'orchestrator' alias) or list [{"agent_id": ..., ...}] of private per-agent embedded MCP servers.
+        embedded_mcp_servers_json: Optional JSON dict/object or list defining private per-agent embedded MCP servers (supports 'orchestrator' alias).
         independent_mcp_servers_json: Optional JSON list or {"mcpServers": {...}} dict of independent MCP server configs with optional 'assigned_agents'.
+        mcp_configs_json: Optional alias for independent_mcp_servers_json.
+        mcp_server_ids: Optional alias for mcp_servers comma-separated IDs.
+        orchestrator_id: Optional custom orchestrator ID override.
+        orchestrator_json: Optional custom orchestrator configuration dict/JSON.
+        subagents_json: Optional list/JSON array of custom SubagentSpec dicts.
+        roles_json: Optional list/JSON array of RoleSpec dicts.
+        skills_json: Optional list/JSON array of SkillSpec dicts.
+        commands_json: Optional list/JSON array of CommandSpec dicts.
+        hooks_json: Optional list/JSON array of HookSpec dicts.
+        edges_json: Optional list/JSON array of TopologyEdge dicts.
+        topology_json: Optional TopologySpec dict/JSON.
+        blueprint_spec_json: Optional base AgentArchitecture dict/JSON overlaid by explicit arguments.
+        enforcement_mode: Topology enforcement mode ('dual', 'prompt', or 'hook').
+        version: Semantic version string (default '1.0.0').
+        tags_json: Optional list/JSON array of tag strings.
+        visual_layout_json: Optional VisualLayout dict/JSON (`{"nodes": {...}}`).
+        save: Persist the blueprint to disk when True (default); run in-memory dry-run when False.
 
     Returns:
-        JSON string containing the created blueprint metadata, YAML definition, assigned subagents, and MCP summaries.
+        JSON string containing status, persistence info, blueprint metadata, MCP summaries, warnings, and YAML.
     """
     _ensure_backend_ready()
 
-    # Parse requested independent MCP IDs
-    requested_mcps = list(dict.fromkeys(m.strip() for m in mcp_servers.split(",") if m.strip()))
+    valid_harnesses = ("antigravity", "claude_code", "opencode")
+    if target_harness not in valid_harnesses:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": f"Invalid target_harness `{target_harness}`. Must be one of {list(valid_harnesses)}.",
+            }
+        )
 
-    # Derive clean ID and Name
-    clean_id = (
-        re.sub(r"[^a-z0-9_-]+", "-", system_id.strip().lower()).strip("-")
-        if system_id
-        else re.sub(r"[^a-z0-9_-]+", "-", description.split(".")[0].strip().lower()[:32]).strip("-")
+    try:
+        base_spec = _parse_json_or_obj(blueprint_spec_json, "blueprint_spec_json", (dict,)) or {}
+        orch_override = _parse_json_or_obj(orchestrator_json, "orchestrator_json", (dict,))
+        subagents_override = _parse_json_or_obj(subagents_json, "subagents_json", (list,))
+        roles_override = _parse_json_or_obj(roles_json, "roles_json", (list,))
+        skills_override = _parse_json_or_obj(skills_json, "skills_json", (list,))
+        commands_override = _parse_json_or_obj(commands_json, "commands_json", (list,))
+        hooks_override = _parse_json_or_obj(hooks_json, "hooks_json", (list,))
+        edges_override = _parse_json_or_obj(edges_json, "edges_json", (list,))
+        topology_override = _parse_json_or_obj(topology_json, "topology_json", (dict,))
+        tags_override = _parse_json_or_obj(tags_json, "tags_json", (list,))
+        layout_override = _parse_json_or_obj(visual_layout_json, "visual_layout_json", (dict,))
+        raw_indep_primary = _parse_json_or_obj(
+            independent_mcp_servers_json, "independent_mcp_servers_json", (dict, list)
+        )
+        raw_indep_alias = _parse_json_or_obj(mcp_configs_json, "mcp_configs_json", (dict, list))
+        raw_emb = _parse_json_or_obj(embedded_mcp_servers_json, "embedded_mcp_servers_json", (dict, list))
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+
+    base_meta = base_spec.get("metadata") if isinstance(base_spec.get("metadata"), dict) else {}
+    effective_desc = description.strip() if description.strip() else str(base_meta.get("description") or "").strip()
+
+    # Validate explicit system_id or derive safe slug ID
+    if system_id != "":
+        try:
+            clean_id = validate_safe_slug_id(system_id, "blueprint")
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+    elif isinstance(base_meta.get("id"), str) and base_meta["id"].strip():
+        try:
+            clean_id = validate_safe_slug_id(base_meta["id"], "blueprint")
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+    else:
+        derived_id = (
+            re.sub(r"[^a-z0-9_-]+", "-", effective_desc.split(".")[0].strip().lower()[:32]).strip("-")
+            if effective_desc
+            else "agentic-system-custom"
+        )
+        if not derived_id:
+            derived_id = "agentic-system-custom"
+        try:
+            clean_id = validate_safe_slug_id(derived_id, "blueprint")
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+
+    display_name = (
+        system_name.strip()
+        if system_name.strip()
+        else (str(base_meta.get("name") or "").strip() or clean_id.replace("-", " ").title())
     )
-    if not clean_id:
-        clean_id = "agentic-system-custom"
+    effective_version = (
+        version.strip()
+        if (version and version.strip() and version.strip() != "1.0.0")
+        else (str(base_meta.get("version") or "").strip() or "1.0.0")
+    )
 
-    display_name = system_name.strip() if system_name else clean_id.replace("-", " ").title()
-
-    # Resolve independent MCP specs from catalog + optional independent_mcp_servers_json
+    # Parse requested independent MCP IDs and configs
+    combined_mcp_str = ",".join(
+        part for part in (mcp_servers, mcp_server_ids) if isinstance(part, str) and part.strip()
+    )
+    requested_mcps = list(dict.fromkeys(m.strip() for m in combined_mcp_str.split(",") if m.strip()))
     resolved_by_id: Dict[str, MCPServerSpec] = {m: resolve_mcp_spec(m) for m in requested_mcps}
     explicit_assigned_agents: Dict[str, List[str]] = {}
 
-    if independent_mcp_servers_json.strip():
-        try:
-            raw_indep = json_loads_sanitized(independent_mcp_servers_json)
-        except Exception as exc:
-            return json.dumps({"status": "error", "message": f"Invalid independent_mcp_servers_json: {exc}"})
-
-        indep_items: List[tuple[str, Any, Optional[List[str]]]] = []
-        if isinstance(raw_indep, dict):
-            if isinstance(raw_indep.get("mcpServers"), dict):
-                for k, v in raw_indep["mcpServers"].items():
-                    assigned = v.get("assigned_agents") if isinstance(v, dict) else None
-                    indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
-            elif isinstance(raw_indep.get("mcp"), dict):
-                for k, v in raw_indep["mcp"].items():
-                    assigned = v.get("assigned_agents") if isinstance(v, dict) else None
-                    indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
-            elif "id" in raw_indep or any(k in raw_indep for k in _MCP_CONFIG_KEYS):
-                assigned = raw_indep.get("assigned_agents")
-                indep_items.append(
-                    (
-                        str(raw_indep.get("id") or "").strip(),
-                        raw_indep,
-                        assigned if isinstance(assigned, list) else None,
-                    )
-                )
-            else:
-                for k, v in raw_indep.items():
-                    assigned = v.get("assigned_agents") if isinstance(v, dict) else None
-                    indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
-        elif isinstance(raw_indep, list):
-            for item in raw_indep:
-                if isinstance(item, dict) and isinstance(item.get("mcpServers"), dict):
-                    for k, v in item["mcpServers"].items():
-                        assigned = v.get("assigned_agents") if isinstance(v, dict) else None
-                        indep_items.append((str(k).strip(), v, assigned if isinstance(assigned, list) else None))
-                elif isinstance(item, dict):
-                    assigned = item.get("assigned_agents")
-                    indep_items.append(
-                        (
-                            str(item.get("id") or "").strip(),
-                            item,
-                            assigned if isinstance(assigned, list) else None,
-                        )
-                    )
-                else:
-                    indep_items.append(("", item, None))
-        else:
-            return json.dumps({"status": "error", "message": "independent_mcp_servers_json must be a JSON list or object."})
-
-        for fb_id, entry_obj, assigned in indep_items:
+    for raw_indep_obj, p_name in (
+        (raw_indep_primary, "independent_mcp_servers_json"),
+        (raw_indep_alias, "mcp_configs_json"),
+    ):
+        if raw_indep_obj is not None:
             try:
-                spec = _resolve_mcp_entry(entry_obj, fallback_id=fb_id)
+                _resolve_independent_mcps_payload(
+                    raw_indep_obj,
+                    p_name,
+                    resolved_by_id,
+                    requested_mcps,
+                    explicit_assigned_agents,
+                )
             except Exception as exc:
-                return json.dumps({"status": "error", "message": f"Invalid independent MCP entry: {exc}"})
-            resolved_by_id[spec.id] = spec
-            if spec.id not in requested_mcps:
-                requested_mcps.append(spec.id)
-            if assigned is not None:
-                explicit_assigned_agents[spec.id] = [str(a).strip() for a in assigned if str(a).strip()]
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "message": f"Invalid independent MCP entry: {exc}",
+                        "errors": _format_validation_errors(exc),
+                    }
+                )
 
-    resolved_mcps: List[MCPServerSpec] = list(resolved_by_id.values())
+    # Combine top-level MCPs from base_spec (preserving any duplicates for schema validation) + resolved_by_id
+    base_top_mcps: List[Any] = []
+    if isinstance(base_spec.get("mcp_servers"), list):
+        for entry in base_spec["mcp_servers"]:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip() in resolved_by_id:
+                base_top_mcps.append(resolved_by_id[entry["id"].strip()].model_dump(mode="python"))
+            else:
+                base_top_mcps.append(copy.deepcopy(entry))
+    seen_base_mcp_ids = {
+        str(m.get("id")).strip()
+        for m in base_top_mcps
+        if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()
+    }
+    for mid, spec in resolved_by_id.items():
+        if mid not in seen_base_mcp_ids:
+            base_top_mcps.append(spec.model_dump(mode="python"))
 
-    # Model resolution based on harness
+    has_custom_spec = bool(
+        base_spec
+        or orch_override is not None
+        or subagents_override is not None
+        or roles_override is not None
+        or skills_override is not None
+        or commands_override is not None
+        or hooks_override is not None
+        or edges_override is not None
+        or topology_override is not None
+        or orchestrator_id.strip()
+    )
+
     default_orch_models = {
         "antigravity": "gemini-4-argon-medium",
         "claude_code": "claude-3-5-sonnet-20241022",
@@ -518,200 +1113,454 @@ def describe_and_build_system(
         "claude_code": "claude-3-5-sonnet-20241022",
         "opencode": "deepseek-v4.1-flash-free",
     }
+    harness_tier_defaults = DEFAULT_MODEL_TIER_MAP.get(target_harness, {})  # type: ignore[arg-type]
 
-    # Generate specialized subagents based on description and MCPs
-    subagents: List[SubagentSpec] = []
-    edges: List[TopologyEdge] = []
+    # Resolve topology pattern & enforcement mode
+    topo_raw: Dict[str, Any] = copy.deepcopy(base_spec.get("topology")) if isinstance(base_spec.get("topology"), dict) else {}
+    if topology_override is not None:
+        topo_raw = _deep_merge_dicts(topo_raw, topology_override)
 
-    # Domain heuristic to tailor roles
-    is_financial = any(m in requested_mcps for m in ["sqlite", "yahoofinance"]) or "financial" in description.lower()
-    is_tdd = "tdd" in description.lower() or "test-driven" in description.lower() or "user story" in description.lower()
-    is_security = "security" in description.lower() or "bugfix" in description.lower() or "triage" in description.lower() or "code-graph" in requested_mcps
-
-    if is_financial:
-        subagents = [
-            SubagentSpec(
-                id="market_data_collector",
-                name="Market Data & News Ingestion Analyst",
-                role="Uses yahoofinance and sqlite MCPs to fetch ticker history, earnings reports, and historical news.",
-                model="coding",
-                harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                system_prompt="Fetch stock price history, company metrics, and recent news articles via Yahoo Finance and SQLite MCP tools. Never fabricate financial data.",
-                tools=["read", "grep", "glob"],
-                mcp_servers=[m for m in requested_mcps if m in ["sqlite", "yahoofinance"]],
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": True},
-                max_turns=15,
-            ),
-            SubagentSpec(
-                id="correlation_analyst",
-                name="Financial Correlation & Anomaly Analyst",
-                role="Correlates historical price movements with news sentiment and macro events, storing findings in SQLite.",
-                model="reasoning",
-                harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                system_prompt="Analyze ingested financial data for anomalies and correlations with published news. Formulate structured insight tables and charts.",
-                tools=["read", "write", "edit", "grep"],
-                mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                max_turns=20,
-            ),
-            SubagentSpec(
-                id="report_qa_auditor",
-                name="Financial Report QA & Verification Auditor",
-                role="Verifies calculations, source citations, and outputs against deterministic accuracy checks.",
-                model="reasoning",
-                harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                system_prompt="Audit all generated financial findings. Verify numbers against SQLite queries and confirm zero hallucinated tickers.",
-                tools=["read", "bash"],
-                mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
-                permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
-                max_turns=12,
-            ),
-        ]
-    elif is_tdd:
-        subagents = [
-            SubagentSpec(
-                id="test_suite_author",
-                name="TDD Test Suite Author (Red Phase)",
-                role="Reads user stories and acceptance criteria, then drafts comprehensive pytest suites before implementation begins.",
-                model="coding",
-                harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                system_prompt="Write comprehensive, failing unit and integration tests based on the user story acceptance criteria. Strictly follow TDD Red Phase.",
-                tools=["read", "write", "edit", "grep", "glob"],
-                mcp_servers=[m for m in requested_mcps if m != "stitch"],
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                max_turns=15,
-            ),
-            SubagentSpec(
-                id="feature_developer",
-                name="Feature Implementation Developer (Green Phase)",
-                role="Implements minimal clean code to make all test cases pass without modifying the tests.",
-                model="coding",
-                harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                system_prompt="Implement the requested functions and classes to pass all authored tests. Do not touch test files.",
-                tools=["read", "write", "edit", "grep", "glob"],
-                mcp_servers=[m for m in requested_mcps if m != "stitch"],
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                max_turns=25,
-            ),
-            SubagentSpec(
-                id="refactor_and_verifier",
-                name="TDD Refactorer & Coverage Verifier (Refactor Phase)",
-                role="Runs pytest suites, audits code coverage, refactors code for cleanliness, and validates final pass verdict.",
-                model="reasoning",
-                harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                system_prompt="Run pytest -v inside the sandbox, verify 100% test pass rate and high coverage, and refactor for maintainability.",
-                tools=["read", "write", "edit", "bash"],
-                mcp_servers=[m for m in requested_mcps],
-                permissions={"allow_shell": True, "allow_write": True, "allow_network": False},
-                max_turns=15,
-            ),
-        ]
-    elif is_security:
-        subagents = [
-            SubagentSpec(
-                id="code_graph_architect",
-                name="Codebase AST & Impact Auditor",
-                role="Uses code-graph MCP to inspect AST nodes, call graphs, and dead code to locate vulnerable entrypoints.",
-                model="reasoning",
-                harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                system_prompt="Inspect the codebase using code-graph MCP tools. Map function call trees, data flow, and identify vulnerability blast radius.",
-                tools=["read", "grep", "glob"],
-                mcp_servers=[m for m in requested_mcps if m == "code-graph"],
-                permissions={"allow_shell": False, "allow_write": False, "allow_network": False},
-                max_turns=15,
-            ),
-            SubagentSpec(
-                id="security_patch_engineer",
-                name="Security Patch & Bugfix Engineer",
-                role="Applies targeted, least-intrusive patches to fix identified security vulnerabilities and bugs.",
-                model="coding",
-                harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                system_prompt="Implement precise security patches and bugfixes. Ensure no regressions in existing functionality.",
-                tools=["read", "write", "edit", "grep", "glob"],
-                mcp_servers=[m for m in requested_mcps if m == "code-graph"],
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                max_turns=20,
-            ),
-            SubagentSpec(
-                id="regression_security_verifier",
-                name="Regression & Static Audit Verifier",
-                role="Executes pytest suites, AST validation, and security regression checks to ensure zero vulnerabilities remain.",
-                model="reasoning",
-                harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                system_prompt="Run pytest -v, execute AST static checks, and verify that the security issue is resolved with zero side effects.",
-                tools=["read", "bash"],
-                mcp_servers=[m for m in requested_mcps if m == "code-graph"],
-                permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
-                max_turns=12,
-            ),
-        ]
+    valid_topology_patterns = [
+        "solo",
+        "sequential-pipeline",
+        "generator-verifier-loop",
+        "parallel-swarm",
+        "router-dispatcher",
+        "hierarchical-custom",
+    ]
+    if "pattern" in topo_raw and topo_raw["pattern"]:
+        pattern_val = str(topo_raw["pattern"])
     else:
-        # General multi-agent builder
-        subagents = [
-            SubagentSpec(
-                id="specialist_investigator",
-                name="Domain Specialist & Investigator",
-                role="Explores requirements, analyzes inputs, and utilizes assigned MCP servers.",
-                model="coding",
-                harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                system_prompt="Investigate inputs and utilize assigned MCP tools to formulate the core plan.",
-                tools=["read", "grep", "glob"],
-                mcp_servers=requested_mcps,
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                max_turns=15,
-            ),
-            SubagentSpec(
-                id="implementation_specialist",
-                name="Implementation Specialist",
-                role="Executes the planned changes with write access.",
-                model="coding",
-                harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                system_prompt="Implement deliverables accurately according to the plan.",
-                tools=["read", "write", "edit", "grep", "glob"],
-                mcp_servers=requested_mcps,
-                permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                max_turns=20,
-            ),
-            SubagentSpec(
-                id="quality_verifier",
-                name="Quality & Test Verifier",
-                role="Validates outputs and runs verification checks.",
-                model="reasoning",
-                harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                system_prompt="Audit deliverables and execute verification tests to ensure quality.",
-                tools=["read", "bash"],
-                mcp_servers=requested_mcps,
-                permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
-                max_turns=12,
-            ),
-        ]
+        pattern_val = topology_pattern if topology_pattern in valid_topology_patterns else "generator-verifier-loop"
 
-    # Build orchestrator
-    orchestrator = OrchestratorSpec(
-        id=f"{clean_id.replace('-', '_')}_orchestrator",
-        name=f"{display_name} Lead Orchestrator",
-        role=f"Leads and coordinates the {display_name} pipeline across subagents.",
-        model="default",
-        harness_models={target_harness: default_orch_models.get(target_harness, "default")},
-        system_prompt=(
-            f"You are the Lead Orchestrator for {display_name}.\n"
-            f"Description: {description}\n"
-            f"Delegate in strict sequence to your specialist subagents:\n"
-            + "\n".join(f"{i+1}. Delegate to `{sa.id}`: {sa.role}" for i, sa in enumerate(subagents))
-            + "\nEnsure all deliverables pass verification checks before declaring completion."
-        ),
-        tools=["read", "grep", "glob", "subagent"],
-        mcp_servers=requested_mcps[:1] if requested_mcps else [],
-        permissions={"allow_shell": False, "allow_write": False, "allow_network": False},
-        budgets={"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
+    # Build subagents list (custom spec, solo empty, or legacy 4-template heuristics)
+    raw_subagents_spec: Optional[List[Any]] = None
+    if subagents_override is not None:
+        raw_subagents_spec = subagents_override
+    elif isinstance(base_spec.get("subagents"), list):
+        raw_subagents_spec = base_spec["subagents"]
+
+    if raw_subagents_spec is not None:
+        subagent_dicts: List[Dict[str, Any]] = []
+        for sa_item in raw_subagents_spec:
+            if not isinstance(sa_item, dict):
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "message": "Each subagent entry must be an object.",
+                        "errors": [{"loc": ["subagents"], "msg": "Each subagent entry must be an object.", "type": "type_error"}],
+                    }
+                )
+            sa_dict = copy.deepcopy(sa_item)
+            sa_model = str(sa_dict.get("model") or "coding").strip() or "coding"
+            sa_dict.setdefault("model", sa_model)
+            if "harness_models" not in sa_dict and sa_model in harness_tier_defaults:
+                sa_dict["harness_models"] = {target_harness: harness_tier_defaults[sa_model]}
+            subagent_dicts.append(sa_dict)
+    elif pattern_val == "solo":
+        subagent_dicts = []
+    else:
+        desc_lower = effective_desc.lower()
+        is_financial = any(m in requested_mcps for m in ["sqlite", "yahoofinance"]) or "financial" in desc_lower
+        is_tdd = "tdd" in desc_lower or "test-driven" in desc_lower or "user story" in desc_lower
+        is_security = (
+            "security" in desc_lower
+            or "bugfix" in desc_lower
+            or "triage" in desc_lower
+            or "code-graph" in requested_mcps
+        )
+
+        if is_financial:
+            template_subagents = [
+                SubagentSpec(
+                    id="market_data_collector",
+                    name="Market Data & News Ingestion Analyst",
+                    role="Uses yahoofinance and sqlite MCPs to fetch ticker history, earnings reports, and historical news.",
+                    model="coding",
+                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                    system_prompt="Fetch stock price history, company metrics, and recent news articles via Yahoo Finance and SQLite MCP tools. Never fabricate financial data.",
+                    tools=["read", "grep", "glob"],
+                    mcp_servers=[m for m in requested_mcps if m in ["sqlite", "yahoofinance"]],
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": True},
+                    max_turns=15,
+                ),
+                SubagentSpec(
+                    id="correlation_analyst",
+                    name="Financial Correlation & Anomaly Analyst",
+                    role="Correlates historical price movements with news sentiment and macro events, storing findings in SQLite.",
+                    model="reasoning",
+                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                    system_prompt="Analyze ingested financial data for anomalies and correlations with published news. Formulate structured insight tables and charts.",
+                    tools=["read", "write", "edit", "grep"],
+                    mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                    max_turns=20,
+                ),
+                SubagentSpec(
+                    id="report_qa_auditor",
+                    name="Financial Report QA & Verification Auditor",
+                    role="Verifies calculations, source citations, and outputs against deterministic accuracy checks.",
+                    model="reasoning",
+                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                    system_prompt="Audit all generated financial findings. Verify numbers against SQLite queries and confirm zero hallucinated tickers.",
+                    tools=["read", "bash"],
+                    mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
+                    permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
+                    max_turns=12,
+                ),
+            ]
+        elif is_tdd:
+            template_subagents = [
+                SubagentSpec(
+                    id="test_suite_author",
+                    name="TDD Test Suite Author (Red Phase)",
+                    role="Reads user stories and acceptance criteria, then drafts comprehensive pytest suites before implementation begins.",
+                    model="coding",
+                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                    system_prompt="Write comprehensive, failing unit and integration tests based on the user story acceptance criteria. Strictly follow TDD Red Phase.",
+                    tools=["read", "write", "edit", "grep", "glob"],
+                    mcp_servers=[m for m in requested_mcps if m != "stitch"],
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                    max_turns=15,
+                ),
+                SubagentSpec(
+                    id="feature_developer",
+                    name="Feature Implementation Developer (Green Phase)",
+                    role="Implements minimal clean code to make all test cases pass without modifying the tests.",
+                    model="coding",
+                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                    system_prompt="Implement the requested functions and classes to pass all authored tests. Do not touch test files.",
+                    tools=["read", "write", "edit", "grep", "glob"],
+                    mcp_servers=[m for m in requested_mcps if m != "stitch"],
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                    max_turns=25,
+                ),
+                SubagentSpec(
+                    id="refactor_and_verifier",
+                    name="TDD Refactorer & Coverage Verifier (Refactor Phase)",
+                    role="Runs pytest suites, audits code coverage, refactors code for cleanliness, and validates final pass verdict.",
+                    model="reasoning",
+                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                    system_prompt="Run pytest -v inside the sandbox, verify 100% test pass rate and high coverage, and refactor for maintainability.",
+                    tools=["read", "write", "edit", "bash"],
+                    mcp_servers=[m for m in requested_mcps],
+                    permissions={"allow_shell": True, "allow_write": True, "allow_network": False},
+                    max_turns=15,
+                ),
+            ]
+        elif is_security:
+            template_subagents = [
+                SubagentSpec(
+                    id="code_graph_architect",
+                    name="Codebase AST & Impact Auditor",
+                    role="Uses code-graph MCP to inspect AST nodes, call graphs, and dead code to locate vulnerable entrypoints.",
+                    model="reasoning",
+                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                    system_prompt="Inspect the codebase using code-graph MCP tools. Map function call trees, data flow, and identify vulnerability blast radius.",
+                    tools=["read", "grep", "glob"],
+                    mcp_servers=[m for m in requested_mcps if m == "code-graph"],
+                    permissions={"allow_shell": False, "allow_write": False, "allow_network": False},
+                    max_turns=15,
+                ),
+                SubagentSpec(
+                    id="security_patch_engineer",
+                    name="Security Patch & Bugfix Engineer",
+                    role="Applies targeted, least-intrusive patches to fix identified security vulnerabilities and bugs.",
+                    model="coding",
+                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                    system_prompt="Implement precise security patches and bugfixes. Ensure no regressions in existing functionality.",
+                    tools=["read", "write", "edit", "grep", "glob"],
+                    mcp_servers=[m for m in requested_mcps if m == "code-graph"],
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                    max_turns=20,
+                ),
+                SubagentSpec(
+                    id="regression_security_verifier",
+                    name="Regression & Static Audit Verifier",
+                    role="Executes pytest suites, AST validation, and security regression checks to ensure zero vulnerabilities remain.",
+                    model="reasoning",
+                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                    system_prompt="Run pytest -v, execute AST static checks, and verify that the security issue is resolved with zero side effects.",
+                    tools=["read", "bash"],
+                    mcp_servers=[m for m in requested_mcps if m == "code-graph"],
+                    permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
+                    max_turns=12,
+                ),
+            ]
+        else:
+            template_subagents = [
+                SubagentSpec(
+                    id="specialist_investigator",
+                    name="Domain Specialist & Investigator",
+                    role="Explores requirements, analyzes inputs, and utilizes assigned MCP servers.",
+                    model="coding",
+                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                    system_prompt="Investigate inputs and utilize assigned MCP tools to formulate the core plan.",
+                    tools=["read", "grep", "glob"],
+                    mcp_servers=requested_mcps,
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                    max_turns=15,
+                ),
+                SubagentSpec(
+                    id="implementation_specialist",
+                    name="Implementation Specialist",
+                    role="Executes the planned changes with write access.",
+                    model="coding",
+                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                    system_prompt="Implement deliverables accurately according to the plan.",
+                    tools=["read", "write", "edit", "grep", "glob"],
+                    mcp_servers=requested_mcps,
+                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                    max_turns=20,
+                ),
+                SubagentSpec(
+                    id="quality_verifier",
+                    name="Quality & Test Verifier",
+                    role="Validates outputs and runs verification checks.",
+                    model="reasoning",
+                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                    system_prompt="Audit deliverables and execute verification tests to ensure quality.",
+                    tools=["read", "bash"],
+                    mcp_servers=requested_mcps,
+                    permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
+                    max_turns=12,
+                ),
+            ]
+        subagent_dicts = [sa.model_dump(mode="python") for sa in template_subagents]
+
+    # Build orchestrator dict
+    base_orch_raw: Dict[str, Any] = (
+        copy.deepcopy(base_spec.get("orchestrator")) if isinstance(base_spec.get("orchestrator"), dict) else {}
     )
+    if orch_override is not None:
+        base_orch_raw = _deep_merge_dicts(base_orch_raw, orch_override)
 
-    # Apply any explicit assigned_agents overrides from independent_mcp_servers_json
+    if has_custom_spec:
+        orch_id_val = (
+            orchestrator_id.strip()
+            or str(base_orch_raw.get("id") or "").strip()
+            or "root_orchestrator"
+        )
+        default_sub_summary = "\n".join(
+            f"{i + 1}. Delegate to `{sa.get('id', f'subagent_{i+1}')}`: {sa.get('role', '')}"
+            for i, sa in enumerate(subagent_dicts)
+        )
+        default_orch_prompt = (
+            f"You are the Lead Orchestrator for {display_name}.\n"
+            + (f"Description: {effective_desc}\n" if effective_desc else "")
+            + (f"Delegate across specialist subagents:\n{default_sub_summary}\n" if default_sub_summary else "")
+        ).strip()
+        orch_model_val = str(base_orch_raw.get("model") or "default").strip() or "default"
+        orch_dict: Dict[str, Any] = {
+            "id": orch_id_val,
+            "name": base_orch_raw.get("name") or f"{display_name} Lead Orchestrator",
+            "role": base_orch_raw.get("role") or f"Leads and coordinates the {display_name} pipeline across subagents.",
+            "model": orch_model_val,
+            "harness_models": (
+                base_orch_raw["harness_models"]
+                if "harness_models" in base_orch_raw
+                else {target_harness: default_orch_models.get(target_harness, "default")}
+            ),
+            "system_prompt": base_orch_raw.get("system_prompt") or default_orch_prompt,
+            "tools": base_orch_raw["tools"] if "tools" in base_orch_raw else ["read", "grep", "glob", "subagent"],
+            "mcp_servers": base_orch_raw["mcp_servers"] if "mcp_servers" in base_orch_raw else [],
+            "embedded_mcp_servers": base_orch_raw.get("embedded_mcp_servers", []),
+            "permissions": base_orch_raw.get("permissions") or {"allow_shell": False, "allow_write": False, "allow_network": False},
+            "budgets": base_orch_raw.get("budgets") or {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
+        }
+    else:
+        orch_id_val = f"{clean_id.replace('-', '_')}_orchestrator"
+        orch_dict = {
+            "id": orch_id_val,
+            "name": f"{display_name} Lead Orchestrator",
+            "role": f"Leads and coordinates the {display_name} pipeline across subagents.",
+            "model": "default",
+            "harness_models": {target_harness: default_orch_models.get(target_harness, "default")},
+            "system_prompt": (
+                f"You are the Lead Orchestrator for {display_name}.\n"
+                f"Description: {effective_desc}\n"
+                + (
+                    "Delegate in strict sequence to your specialist subagents:\n"
+                    + "\n".join(
+                        f"{i + 1}. Delegate to `{sa['id']}`: {sa.get('role', '')}"
+                        for i, sa in enumerate(subagent_dicts)
+                    )
+                    + "\nEnsure all deliverables pass verification checks before declaring completion."
+                    if subagent_dicts
+                    else "Execute the requested task directly and verify all outputs before declaring completion."
+                )
+            ),
+            "tools": ["read", "grep", "glob", "subagent"],
+            "mcp_servers": requested_mcps[:1] if requested_mcps else [],
+            "embedded_mcp_servers": [],
+            "permissions": {"allow_shell": False, "allow_write": False, "allow_network": False},
+            "budgets": {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
+        }
+
+    roles_list = roles_override if roles_override is not None else (base_spec.get("roles") if "roles" in base_spec else [])
+    skills_list = skills_override if skills_override is not None else (base_spec.get("skills") if "skills" in base_spec else [])
+    commands_list = commands_override if commands_override is not None else (base_spec.get("commands") if "commands" in base_spec else [])
+    hooks_list = hooks_override if hooks_override is not None else (base_spec.get("hooks") if "hooks" in base_spec else [])
+
+    if tags_override is not None:
+        tags_list = [str(t).strip() for t in tags_override if str(t).strip()]
+    elif isinstance(base_meta.get("tags"), list):
+        tags_list = [str(t).strip() for t in base_meta["tags"] if str(t).strip()]
+    else:
+        tags_list = [target_harness, "mcp", pattern_val]
+
+    # Topology edges (explicit or auto-generated only when omitted)
+    explicit_edges_raw: Optional[List[Any]] = None
+    if edges_override is not None:
+        explicit_edges_raw = edges_override
+    elif isinstance(topo_raw.get("edges"), list):
+        explicit_edges_raw = list(topo_raw["edges"])
+
+    raw_edges_for_warnings = copy.deepcopy(explicit_edges_raw) if explicit_edges_raw is not None else None
+
+    if explicit_edges_raw is not None:
+        edges_payload = explicit_edges_raw
+    else:
+        auto_edges: List[Dict[str, Any]] = []
+        if subagent_dicts:
+            first_sa = subagent_dicts[0]
+            auto_edges.append(
+                {
+                    "id": f"edge_orch_to_{first_sa['id']}",
+                    "source": orch_dict["id"],
+                    "target": first_sa["id"],
+                    "condition": "Step 1: Ingest and analyze domain requirements",
+                    "order": 1,
+                    "required": True,
+                    "max_loops": 1,
+                }
+            )
+            for i in range(len(subagent_dicts) - 1):
+                src_sa = subagent_dicts[i]
+                tgt_sa = subagent_dicts[i + 1]
+                auto_edges.append(
+                    {
+                        "id": f"edge_{src_sa['id']}_to_{tgt_sa['id']}",
+                        "source": src_sa["id"],
+                        "target": tgt_sa["id"],
+                        "condition": f"Step {i + 2}: Handoff to {tgt_sa.get('name', tgt_sa['id'])}",
+                        "order": i + 2,
+                        "required": True,
+                        "max_loops": 1,
+                    }
+                )
+            if pattern_val == "generator-verifier-loop" and len(subagent_dicts) >= 2:
+                last_sa = subagent_dicts[-1]
+                prev_sa = subagent_dicts[-2]
+                auto_edges.append(
+                    {
+                        "id": f"edge_loopback_{last_sa['id']}_to_{prev_sa['id']}",
+                        "source": last_sa["id"],
+                        "target": prev_sa["id"],
+                        "condition": "Conditional: If verifier reports FAIL, loop back for revision (max 3 loops)",
+                        "order": len(subagent_dicts) + 1,
+                        "required": False,
+                        "max_loops": 3,
+                    }
+                )
+        edges_payload = auto_edges
+
+    enf_val = str(topo_raw.get("enforcement_mode") or enforcement_mode or "dual").strip()
+    entry_val = str(topo_raw.get("entry_node") or orch_dict["id"]).strip() or orch_dict["id"]
+
+    layout_payload: Dict[str, Any] = (
+        copy.deepcopy(base_spec.get("visual_layout")) if isinstance(base_spec.get("visual_layout"), dict) else {"nodes": {}}
+    )
+    if layout_override is not None:
+        layout_payload = _deep_merge_dicts(layout_payload, layout_override)
+
+    raw_arch: Dict[str, Any] = {
+        "api_version": str(base_spec.get("api_version") or "harnessforge/v1"),
+        "kind": str(base_spec.get("kind") or "AgentArchitecture"),
+        "metadata": {
+            **base_meta,
+            "id": clean_id,
+            "name": display_name,
+            "version": effective_version,
+            "description": effective_desc,
+            "tags": tags_list,
+        },
+        "orchestrator": orch_dict,
+        "subagents": subagent_dicts,
+        "roles": roles_list,
+        "skills": skills_list,
+        "commands": commands_list,
+        "hooks": hooks_list,
+        "mcp_servers": base_top_mcps,
+        "topology": {
+            "pattern": pattern_val,
+            "enforcement_mode": enf_val,
+            "entry_node": entry_val,
+            "edges": edges_payload,
+        },
+        "visual_layout": layout_payload,
+    }
+
+    try:
+        blueprint = AgentArchitecture.model_validate(raw_arch)
+    except (ValidationError, ValueError) as exc:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": f"Blueprint schema validation failed: {exc}",
+                "errors": _format_validation_errors(exc),
+            }
+        )
+
+    # Validate & apply explicit MCP bindings (NEVER silently drop unmatched agent IDs)
+    agent_lookup: Dict[str, Any] = {
+        "orchestrator": blueprint.orchestrator,
+        blueprint.orchestrator.id: blueprint.orchestrator,
+        **{sa.id: sa for sa in blueprint.subagents},
+    }
+    available_agent_ids = [blueprint.orchestrator.id, *[sa.id for sa in blueprint.subagents]]
+
+    unmatched_assigned: set[str] = set()
     if explicit_assigned_agents:
-        all_created_agents = [orchestrator, *subagents]
+        for raw_targets in explicit_assigned_agents.values():
+            for tgt in raw_targets:
+                if tgt not in agent_lookup:
+                    unmatched_assigned.add(tgt)
+
+    emb_pairs: List[tuple[str, str, Any]] = []
+    seen_emb_agents: set[str] = set()
+    if raw_emb is not None:
+        try:
+            emb_pairs, seen_emb_agents = _parse_embedded_mcps_payload(raw_emb)
+        except Exception as exc:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Invalid embedded_mcp_servers_json: {exc}",
+                    "errors": _format_validation_errors(exc),
+                }
+            )
+
+    unmatched_emb = {ag_key for ag_key in seen_emb_agents if ag_key not in agent_lookup}
+    all_unmatched = unmatched_assigned | unmatched_emb
+    if all_unmatched:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": (
+                    f"Unmatched agent ID(s) in MCP bindings: {sorted(all_unmatched)}. "
+                    f"Available agents: {available_agent_ids}."
+                ),
+                "unmatched_agent_ids": sorted(all_unmatched),
+                "available_agent_ids": available_agent_ids,
+            }
+        )
+
+    if explicit_assigned_agents:
+        all_created_agents = [blueprint.orchestrator, *blueprint.subagents]
         for mid, raw_targets in explicit_assigned_agents.items():
             resolved_targets = {
-                orchestrator.id if t == "orchestrator" else t
+                blueprint.orchestrator.id if t == "orchestrator" else t
                 for t in raw_targets
             }
             for ag in all_created_agents:
@@ -721,193 +1570,265 @@ def describe_and_build_system(
                 else:
                     ag.mcp_servers = [x for x in ag.mcp_servers if x != mid]
 
-    # Populate embedded_mcp_servers on matching agents (deduped, NEVER added to visual_layout)
-    if embedded_mcp_servers_json.strip():
+    for ag_key, fb_mcp_id, raw_spec in emb_pairs:
+        target_ag = agent_lookup[ag_key]
         try:
-            raw_emb = json_loads_sanitized(embedded_mcp_servers_json)
+            spec = _resolve_mcp_entry(raw_spec, fallback_id=fb_mcp_id)
         except Exception as exc:
-            return json.dumps({"status": "error", "message": f"Invalid embedded_mcp_servers_json: {exc}"})
-
-        agent_lookup: Dict[str, Any] = {
-            "orchestrator": orchestrator,
-            orchestrator.id: orchestrator,
-            **{sa.id: sa for sa in subagents},
-        }
-        emb_pairs: List[tuple[str, Any]] = []
-        if isinstance(raw_emb, dict):
-            for ag_key, val in raw_emb.items():
-                items = val if isinstance(val, list) else [val]
-                for it in items:
-                    if isinstance(it, dict) and isinstance(it.get("mcpServers"), dict):
-                        for mk, mv in it["mcpServers"].items():
-                            emb_pairs.append((str(ag_key).strip(), {str(mk).strip(): mv}))
-                    else:
-                        emb_pairs.append((str(ag_key).strip(), it))
-        elif isinstance(raw_emb, list):
-            for item in raw_emb:
-                if not isinstance(item, dict):
-                    return json.dumps({"status": "error", "message": "Each item in embedded_mcp_servers_json list must be an object."})
-                ag_key = str(item.get("agent_id") or item.get("owner_agent_id") or "").strip()
-                if not ag_key:
-                    return json.dumps({"status": "error", "message": "Each item in embedded_mcp_servers_json list must specify 'agent_id'."})
-                if "mcp_server" in item:
-                    emb_pairs.append((ag_key, item["mcp_server"]))
-                elif "config" in item and isinstance(item["config"], dict):
-                    cfg_copy = dict(item["config"])
-                    if "id" not in cfg_copy and item.get("id"):
-                        cfg_copy["id"] = item["id"]
-                    emb_pairs.append((ag_key, cfg_copy))
-                elif isinstance(item.get("mcpServers"), dict):
-                    for mk, mv in item["mcpServers"].items():
-                        emb_pairs.append((ag_key, {str(mk).strip(): mv}))
-                else:
-                    cleaned_item = {k: v for k, v in item.items() if k not in ("agent_id", "owner_agent_id")}
-                    if "id" not in cleaned_item and item.get("mcp_id"):
-                        cleaned_item["id"] = item["mcp_id"]
-                    emb_pairs.append((ag_key, cleaned_item))
-        else:
-            return json.dumps({"status": "error", "message": "embedded_mcp_servers_json must be a JSON object or list."})
-
-        for ag_key, raw_spec in emb_pairs:
-            target_ag = agent_lookup.get(ag_key)
-            if target_ag is None:
-                continue
-            try:
-                spec = _resolve_mcp_entry(raw_spec)
-            except Exception as exc:
-                return json.dumps({"status": "error", "message": f"Invalid embedded MCP entry for '{ag_key}': {exc}"})
-            if all(existing.id != spec.id for existing in target_ag.embedded_mcp_servers):
-                target_ag.embedded_mcp_servers.append(spec)
-
-    # Build topology edges
-    edges.append(
-        TopologyEdge(
-            id=f"edge_orch_to_{subagents[0].id}",
-            source=orchestrator.id,
-            target=subagents[0].id,
-            condition="Step 1: Ingest and analyze domain requirements",
-            order=1,
-            required=True,
-            max_loops=1,
-        )
-    )
-    for i in range(len(subagents) - 1):
-        edges.append(
-            TopologyEdge(
-                id=f"edge_{subagents[i].id}_to_{subagents[i+1].id}",
-                source=subagents[i].id,
-                target=subagents[i+1].id,
-                condition=f"Step {i+2}: Handoff to {subagents[i+1].name}",
-                order=i + 2,
-                required=True,
-                max_loops=1,
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Invalid embedded MCP entry for '{ag_key}': {exc}",
+                    "errors": _format_validation_errors(exc),
+                }
             )
-        )
-    # Loop back edge if generator-verifier-loop
-    if topology_pattern == "generator-verifier-loop" and len(subagents) >= 2:
-        edges.append(
-            TopologyEdge(
-                id=f"edge_loopback_{subagents[-1].id}_to_{subagents[-2].id}",
-                source=subagents[-1].id,
-                target=subagents[-2].id,
-                condition="Conditional: If verifier reports FAIL, loop back for revision (max 3 loops)",
-                order=len(subagents) + 1,
-                required=False,
-                max_loops=3,
-            )
-        )
+        if all(existing.id != spec.id for existing in target_ag.embedded_mcp_servers):
+            target_ag.embedded_mcp_servers.append(spec)
 
-    # Construct AgentArchitecture
-    valid_topology_patterns = [
-        "solo",
-        "sequential-pipeline",
-        "generator-verifier-loop",
-        "parallel-swarm",
-        "router-dispatcher",
-        "hierarchical-custom",
-    ]
-    pattern_val = topology_pattern if topology_pattern in valid_topology_patterns else "generator-verifier-loop"
-
-    layout_nodes: Dict[str, NodePosition] = {
-        orchestrator.id: NodePosition(x=380.0, y=40.0),
-    }
-    agent_ids = {orchestrator.id}
-    for idx, sa in enumerate(subagents):
-        layout_nodes[sa.id] = NodePosition(x=100.0 + idx * 290.0, y=260.0)
-        agent_ids.add(sa.id)
-    for idx, srv in enumerate(resolved_mcps):
-        layout_key = f"mcp:{srv.id}" if srv.id in agent_ids else srv.id
-        layout_nodes[layout_key] = NodePosition(x=680.0, y=300.0 + idx * 140.0)
-
-    blueprint = AgentArchitecture(
-        api_version="harnessforge/v1",
-        kind="AgentArchitecture",
-        metadata=BlueprintMetadata(
-            id=clean_id,
-            name=display_name,
-            version="1.0.0",
-            description=description,
-            tags=[target_harness, "mcp", pattern_val],
-        ),
-        orchestrator=orchestrator,
-        subagents=subagents,
-        skills=[],
-        commands=[],
-        hooks=[],
-        mcp_servers=resolved_mcps,
-        topology=TopologySpec(
-            pattern=pattern_val,
-            enforcement_mode="dual",
-            entry_node=orchestrator.id,
-            edges=edges,
-        ),
-        visual_layout=VisualLayout(nodes=layout_nodes),
-    )
-
+    _ensure_visual_layout(blueprint, preserve_existing=True, prune_stale=False, auto_populate=True)
     blueprint.normalize_topology_edges()
-    yaml_str = blueprint_to_yaml(blueprint)
+    warnings = _collect_blueprint_warnings(blueprint, raw_edges_for_warnings)
 
-    return json.dumps(
-        {
-            "status": "success",
-            "blueprint_id": clean_id,
-            "name": display_name,
-            "orchestrator_id": orchestrator.id,
-            "subagents": [sa.id for sa in subagents],
-            **_summarize_blueprint_mcps(blueprint),
-            "yaml": yaml_str,
-        },
-        indent=2,
+    if save:
+        existing_before = _storage_get_blueprint(blueprint.metadata.id)
+        saved_bp, yaml_str, target_path = _storage_save_blueprint(blueprint)
+        action = "updated" if existing_before else "created"
+        file_path_out: Optional[Path] = target_path
+    else:
+        saved_bp = blueprint
+        yaml_str = blueprint_to_yaml(blueprint)
+        action = "dry_run"
+        file_path_out = None
+
+    payload = _build_blueprint_response_payload(
+        saved_bp,
+        clean_yaml=yaml_str,
+        action=action,
+        file_path=file_path_out,
+        warnings=warnings,
+        saved=save,
+    )
+    return json.dumps(payload, indent=2)
+
+
+@mcp_server.tool()
+def save_blueprint(
+    blueprint_yaml: str = "",
+    blueprint_spec: Optional[Union[Dict[str, Any], str]] = None,
+    blueprint_id: str = "",
+    overwrite: bool = True,
+    previous_id: str = "",
+    preserve_layout: bool = True,
+    auto_layout: bool = True,
+) -> str:
+    """Create or upsert a HarnessForge AgentArchitecture blueprint from YAML or structured JSON spec.
+
+    Args:
+        blueprint_yaml: Raw YAML string of the AgentArchitecture blueprint (mutually exclusive with blueprint_spec).
+        blueprint_spec: Structured AgentArchitecture dict or JSON string (mutually exclusive with blueprint_yaml).
+        blueprint_id: Optional slug ID override/verification for metadata.id.
+        overwrite: Allow updating an existing blueprint with the same ID (default True).
+        previous_id: Optional old blueprint ID to delete after renaming/saving to a new ID.
+        preserve_layout: Preserve matching visual_layout nodes from existing blueprint when omitted (default True).
+        auto_layout: Auto-populate missing visual_layout coordinates for top-level nodes (default True).
+
+    Returns:
+        JSON string with validation status, action ('created'/'updated'), file_path, warnings, MCP summary, and YAML.
+    """
+    return _save_blueprint_impl(
+        blueprint_yaml=blueprint_yaml,
+        blueprint_spec=blueprint_spec,
+        blueprint_id=blueprint_id,
+        overwrite=overwrite,
+        previous_id=previous_id,
+        preserve_layout=preserve_layout,
+        auto_layout=auto_layout,
     )
 
 
 @mcp_server.tool()
-def validate_and_save_blueprint(blueprint_yaml: str) -> str:
-    """Validate a blueprint YAML string against the HarnessForge schema and save it to disk.
+def update_blueprint(
+    blueprint_id: str,
+    patch_spec: Optional[Union[Dict[str, Any], str]] = None,
+    patch_yaml: str = "",
+    merge_lists_by_id: bool = False,
+    auto_layout: bool = True,
+) -> str:
+    """Partially update an existing saved blueprint using a JSON/dict or YAML patch.
+
+    Deep-merges `metadata`, `orchestrator` (including `permissions`/`budgets`/`harness_models`), `topology`, and
+    `visual_layout`. Top-level list fields (`subagents`, `roles`, `skills`, `commands`, `hooks`, `mcp_servers`) are
+    either replaced (`merge_lists_by_id=False`) or merged by item `id` (`merge_lists_by_id=True`).
 
     Args:
-        blueprint_yaml: The raw YAML string of the AgentArchitecture blueprint.
+        blueprint_id: Existing blueprint slug ID to patch.
+        patch_spec: Partial blueprint patch dict or JSON string (mutually exclusive with patch_yaml).
+        patch_yaml: Partial blueprint patch YAML string (mutually exclusive with patch_spec).
+        merge_lists_by_id: When True, merge top-level list items by `id` instead of replacing lists.
+        auto_layout: Auto-populate missing visual_layout nodes and prune stale node keys (default True).
 
     Returns:
-        JSON string confirming validation, saved file path, and blueprint summary.
+        JSON string with updated blueprint metadata, warnings, MCP summary, and canonical YAML.
     """
     _ensure_backend_ready()
     try:
-        bp = yaml_to_blueprint(blueprint_yaml)
-    except Exception as exc:
-        return json.dumps({"status": "error", "message": f"Schema validation failed: {exc}"})
+        clean_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
 
-    saved_bp, clean_yaml, target_path = save_blueprint(bp)
-    return json.dumps(
-        {
-            "status": "success",
-            "blueprint_id": saved_bp.metadata.id,
-            "name": saved_bp.metadata.name,
-            "file_path": str(target_path),
-            "subagents_count": len(saved_bp.subagents),
-            **_summarize_blueprint_mcps(saved_bp),
-        },
-        indent=2,
+    found = _storage_get_blueprint(clean_id)
+    if not found:
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_id}` not found."})
+    existing_bp, _, _ = found
+
+    has_yaml = isinstance(patch_yaml, str) and bool(patch_yaml.strip())
+    has_spec = patch_spec is not None and not (isinstance(patch_spec, str) and not patch_spec.strip())
+    if has_yaml and has_spec:
+        msg = "Provide either patch_spec or patch_yaml, not both."
+        return json.dumps({"status": "error", "message": msg, "errors": [{"loc": [], "msg": msg, "type": "ValueError"}]})
+    if not has_yaml and not has_spec:
+        msg = "Either patch_spec or patch_yaml must be provided."
+        return json.dumps({"status": "error", "message": msg, "errors": [{"loc": [], "msg": msg, "type": "ValueError"}]})
+
+    if has_yaml:
+        try:
+            parsed_patch = yaml_safe_load_sanitized(patch_yaml)
+        except Exception as exc:
+            return json.dumps({"status": "error", "message": f"Invalid patch_yaml: {exc}", "errors": _format_validation_errors(exc)})
+        if not isinstance(parsed_patch, dict):
+            msg = "patch_yaml must decode to a YAML mapping/object."
+            return json.dumps({"status": "error", "message": msg, "errors": [{"loc": [], "msg": msg, "type": "ValueError"}]})
+        patch_dict = copy.deepcopy(parsed_patch)
+    else:
+        try:
+            patch_dict = copy.deepcopy(_parse_json_or_obj(patch_spec, "patch_spec", (dict,)))
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
+
+    base_dict = existing_bp.model_dump(mode="python")
+    top_list_fields = ("subagents", "roles", "skills", "commands", "hooks", "mcp_servers")
+
+    merged_dict = _deep_merge_dicts(base_dict, {k: v for k, v in patch_dict.items() if k not in top_list_fields})
+    for list_field in top_list_fields:
+        if list_field not in patch_dict:
+            continue
+        patch_list = patch_dict[list_field]
+        if not merge_lists_by_id or not isinstance(patch_list, list):
+            merged_dict[list_field] = copy.deepcopy(patch_list)
+            continue
+        existing_list = list(base_dict.get(list_field) or [])
+        by_id_idx: Dict[str, int] = {}
+        for idx, item in enumerate(existing_list):
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                by_id_idx[item["id"].strip()] = idx
+        for patch_item in patch_list:
+            if isinstance(patch_item, dict) and isinstance(patch_item.get("id"), str) and patch_item["id"].strip():
+                pid = patch_item["id"].strip()
+                if pid in by_id_idx:
+                    ex_idx = by_id_idx[pid]
+                    existing_list[ex_idx] = _deep_merge_dicts(existing_list[ex_idx], patch_item)
+                    continue
+            existing_list.append(copy.deepcopy(patch_item))
+        merged_dict[list_field] = existing_list
+
+    raw_edges = _extract_raw_edges_from_dict(merged_dict)
+
+    try:
+        updated_bp = AgentArchitecture.model_validate(merged_dict)
+    except (ValidationError, ValueError) as exc:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": f"Schema validation failed: {exc}",
+                "errors": _format_validation_errors(exc),
+            }
+        )
+
+    if auto_layout:
+        _ensure_visual_layout(
+            updated_bp,
+            existing_layout=existing_bp.visual_layout,
+            preserve_existing=True,
+            prune_stale=True,
+            auto_populate=True,
+        )
+    updated_bp.normalize_topology_edges()
+    warnings = _collect_blueprint_warnings(updated_bp, raw_edges)
+    saved_bp, clean_yaml, target_path = _storage_save_blueprint(updated_bp)
+
+    if saved_bp.metadata.id != clean_id:
+        _storage_delete_blueprint(clean_id)
+
+    payload = _build_blueprint_response_payload(
+        saved_bp,
+        clean_yaml=clean_yaml,
+        action="updated",
+        file_path=target_path,
+        warnings=warnings,
+    )
+    return json.dumps(payload, indent=2)
+
+
+@mcp_server.tool()
+def delete_blueprint(blueprint_id: str) -> str:
+    """Delete a saved architecture blueprint from persistent YAML storage.
+
+    Args:
+        blueprint_id: Safe slug ID of the blueprint to delete.
+
+    Returns:
+        JSON string confirming deletion or returning an error if invalid or missing.
+    """
+    _ensure_backend_ready()
+    try:
+        clean_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "deleted": False, "message": str(exc)})
+    deleted = _storage_delete_blueprint(clean_id)
+    if not deleted:
+        return json.dumps(
+            {
+                "status": "error",
+                "deleted": False,
+                "blueprint_id": clean_id,
+                "message": f"Blueprint `{clean_id}` not found.",
+            }
+        )
+    return json.dumps({"status": "success", "deleted": True, "blueprint_id": clean_id}, indent=2)
+
+
+@mcp_server.tool()
+def validate_and_save_blueprint(
+    blueprint_yaml: str = "",
+    blueprint_spec: Optional[Union[Dict[str, Any], str]] = None,
+    blueprint_id: str = "",
+    overwrite: bool = True,
+    previous_id: str = "",
+    preserve_layout: bool = True,
+    auto_layout: bool = True,
+) -> str:
+    """Validate a blueprint YAML or JSON spec against the HarnessForge schema and save it to disk.
+
+    Args:
+        blueprint_yaml: The raw YAML string of the AgentArchitecture blueprint.
+        blueprint_spec: Optional structured AgentArchitecture dict or JSON string (alternative to blueprint_yaml).
+        blueprint_id: Optional slug ID override/verification for metadata.id.
+        overwrite: Allow updating an existing blueprint with the same ID (default True).
+        previous_id: Optional old blueprint ID to delete after renaming/saving.
+        preserve_layout: Preserve matching visual_layout nodes from existing blueprint when omitted (default True).
+        auto_layout: Auto-populate missing visual_layout coordinates (default True).
+
+    Returns:
+        JSON string confirming validation, saved file path, warnings, and blueprint summary.
+    """
+    return _save_blueprint_impl(
+        blueprint_yaml=blueprint_yaml,
+        blueprint_spec=blueprint_spec,
+        blueprint_id=blueprint_id,
+        overwrite=overwrite,
+        previous_id=previous_id,
+        preserve_layout=preserve_layout,
+        auto_layout=auto_layout,
     )
 
 
@@ -934,9 +1855,13 @@ def upsert_blueprint_mcp_server(
         JSON string with updated blueprint MCP summary and YAML.
     """
     _ensure_backend_ready()
-    found = get_blueprint(blueprint_id)
+    try:
+        clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+    found = _storage_get_blueprint(clean_bp_id)
     if not found:
-        return json.dumps({"status": "error", "message": f"Blueprint `{blueprint_id}` not found."})
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
     bp, _, _ = found
 
     clean_mcp_id = (mcp_id or "").strip()
@@ -984,7 +1909,7 @@ def upsert_blueprint_mcp_server(
             owner_agent.embedded_mcp_servers.append(spec)
             action = "created"
 
-        saved_bp, clean_yaml, _ = save_blueprint(bp)
+        saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
         return json.dumps(
             {
                 "status": "success",
@@ -1043,7 +1968,7 @@ def upsert_blueprint_mcp_server(
         action = "created"
 
     _place_independent_mcp_layout_node(bp, clean_mcp_id)
-    saved_bp, clean_yaml, _ = save_blueprint(bp)
+    saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
     return json.dumps(
         {
             "status": "success",
@@ -1079,9 +2004,13 @@ def convert_blueprint_mcp_scope(
         JSON string describing the conversion result, resulting ID, MCP summary, and YAML.
     """
     _ensure_backend_ready()
-    found = get_blueprint(blueprint_id)
+    try:
+        clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+    found = _storage_get_blueprint(clean_bp_id)
     if not found:
-        return json.dumps({"status": "error", "message": f"Blueprint `{blueprint_id}` not found."})
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
     bp, _, _ = found
 
     clean_mcp_id = (mcp_id or "").strip()
@@ -1142,7 +2071,7 @@ def convert_blueprint_mcp_scope(
             source_agent.mcp_servers.append(promoted_id)
         _place_independent_mcp_layout_node(bp, promoted_id, near_agent_id=source_agent.id)
 
-        saved_bp, clean_yaml, _ = save_blueprint(bp)
+        saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
         return json.dumps(
             {
                 "status": "success",
@@ -1218,7 +2147,7 @@ def convert_blueprint_mcp_scope(
     else:
         target_agent.embedded_mcp_servers.append(cloned_spec)
 
-    saved_bp, clean_yaml, _ = save_blueprint(bp)
+    saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
     return json.dumps(
         {
             "status": "success",
@@ -1255,9 +2184,13 @@ def remove_blueprint_mcp_server(
         JSON string confirming removal/detachment with updated MCP summary and YAML.
     """
     _ensure_backend_ready()
-    found = get_blueprint(blueprint_id)
+    try:
+        clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+    found = _storage_get_blueprint(clean_bp_id)
     if not found:
-        return json.dumps({"status": "error", "message": f"Blueprint `{blueprint_id}` not found."})
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
     bp, _, _ = found
 
     clean_mcp_id = (mcp_id or "").strip()
@@ -1347,7 +2280,7 @@ def remove_blueprint_mcp_server(
             owner = emb_owners[0]
             owner.embedded_mcp_servers = [s for s in owner.embedded_mcp_servers if s.id != clean_mcp_id]
 
-        saved_bp, clean_yaml, _ = save_blueprint(bp)
+        saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
         return json.dumps(
             {
                 "status": "success",
@@ -1385,7 +2318,7 @@ def remove_blueprint_mcp_server(
             ag.mcp_servers = [m for m in ag.mcp_servers if m != clean_mcp_id]
         _remove_independent_mcp_layout_node(bp, clean_mcp_id)
 
-    saved_bp, clean_yaml, _ = save_blueprint(bp)
+    saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
     return json.dumps(
         {
             "status": "success",
@@ -1402,36 +2335,101 @@ def remove_blueprint_mcp_server(
 
 @mcp_server.tool()
 def compile_and_deploy_system(
-    blueprint_id: str,
+    blueprint_id: str = "",
     harness: str = "antigravity",
     target_workspace_dir: str = "",
     external_docs_dir: str = "",
+    blueprint_yaml: str = "",
+    blueprint_spec: Optional[Union[Dict[str, Any], str]] = None,
 ) -> str:
     """Compile an agent architecture and deploy native files directly to a target workspace.
 
     Generates all native agent prompts, skills, commands, rules, telemetry hooks, and mcp.json
-    for Claude Code, Antigravity, or OpenCode.
+    for Claude Code, Antigravity, or OpenCode. Accepts a persisted `blueprint_id` OR inline
+    `blueprint_yaml` / `blueprint_spec`, and optionally injects `external_docs_dir` Section 7 manifests.
 
     Args:
-        blueprint_id: Blueprint ID (e.g. 'mcp-antigravity-fullstack-studio').
+        blueprint_id: Blueprint ID (optional when `blueprint_yaml` or `blueprint_spec` is provided).
         harness: Target harness ('antigravity', 'claude_code', or 'opencode').
         target_workspace_dir: Directory where the system should be deployed.
         external_docs_dir: Optional path to external reference documentation directory.
+        blueprint_yaml: Optional inline YAML string of the AgentArchitecture blueprint.
+        blueprint_spec: Optional inline structured AgentArchitecture dict or JSON string.
 
     Returns:
-        JSON string listing all generated files, target harness, and deployment status.
+        JSON string listing all generated files, target harness, discovered docs, and deployment status.
     """
     _ensure_backend_ready()
-    found = get_blueprint(blueprint_id)
-    if not found:
-        return json.dumps({"status": "error", "message": f"Blueprint `{blueprint_id}` not found."})
-    blueprint, _, _ = found
 
     valid_harnesses = ["antigravity", "claude_code", "opencode"]
     if harness not in valid_harnesses:
         return json.dumps(
             {"status": "error", "message": f"Invalid harness `{harness}`. Must be one of {valid_harnesses}."}
         )
+
+    has_id = blueprint_id != ""
+    has_yaml = isinstance(blueprint_yaml, str) and bool(blueprint_yaml.strip())
+    has_spec = blueprint_spec is not None and not (isinstance(blueprint_spec, str) and not blueprint_spec.strip())
+    source_count = int(has_id) + int(has_yaml) + int(has_spec)
+    if source_count == 0:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": "Provide one of `blueprint_id`, `blueprint_yaml`, or `blueprint_spec`.",
+            }
+        )
+    if source_count > 1:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": "Provide only one of `blueprint_id`, `blueprint_yaml`, or `blueprint_spec`.",
+            }
+        )
+
+    if has_id:
+        try:
+            clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+        except ValueError as exc:
+            return json.dumps({"status": "error", "message": str(exc)})
+        found = _storage_get_blueprint(clean_bp_id)
+        if not found:
+            return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
+        blueprint, _, _ = found
+    elif has_yaml:
+        try:
+            blueprint = yaml_to_blueprint(blueprint_yaml)
+        except Exception as exc:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Invalid inline blueprint_yaml: {exc}",
+                    "errors": _format_validation_errors(exc),
+                }
+            )
+    else:
+        try:
+            spec_obj = _parse_json_or_obj(blueprint_spec, "blueprint_spec", (dict,))
+            blueprint = AgentArchitecture.model_validate(spec_obj)
+        except (ValidationError, ValueError) as exc:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Invalid inline blueprint_spec: {exc}",
+                    "errors": _format_validation_errors(exc),
+                }
+            )
+
+    docs_path: Optional[Path] = None
+    if external_docs_dir and external_docs_dir.strip():
+        cand_docs = Path(external_docs_dir.strip())
+        docs_path = cand_docs.resolve() if cand_docs.is_absolute() else (ROOT_DIR / cand_docs).resolve()
+        if not docs_path.exists() or not docs_path.is_dir():
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"external_docs_dir `{external_docs_dir}` does not exist or is not a directory.",
+                }
+            )
 
     out_dir = Path(target_workspace_dir) if target_workspace_dir else ROOT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1442,6 +2440,12 @@ def compile_and_deploy_system(
         workspace_dir=str(out_dir),
     )
 
+    discovered_docs = (
+        discover_and_inject_external_docs(compilation, docs_path)
+        if docs_path is not None
+        else []
+    )
+
     deploy_compiled_files(compilation, out_dir)
 
     return json.dumps(
@@ -1450,6 +2454,8 @@ def compile_and_deploy_system(
             "blueprint_id": blueprint.metadata.id,
             "harness": harness,
             "target_workspace": str(out_dir.resolve()),
+            "external_docs_dir": str(docs_path) if docs_path is not None else None,
+            "discovered_docs": discovered_docs,
             "files_count": len(compilation.files),
             "deployed_files": [f.relative_path for f in compilation.files],
             **_summarize_blueprint_mcps(blueprint),
@@ -1483,7 +2489,10 @@ def create_benchmark_task(
         JSON string confirming task creation, file path, and verification checks.
     """
     _ensure_backend_ready()
-    clean_id = re.sub(r"[^a-z0-9_-]+", "-", task_id.strip().lower()).strip("-")
+    try:
+        clean_id = validate_safe_slug_id(task_id, "task")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
     # Parse verifiers
     raw_verifiers: List[Dict[str, Any]] = []
@@ -1492,6 +2501,8 @@ def create_benchmark_task(
             raw_verifiers = json_loads_sanitized(verifiers_json)
         except Exception as exc:
             return json.dumps({"status": "error", "message": f"Invalid verifiers_json: {exc}"})
+        if not isinstance(raw_verifiers, list):
+            return json.dumps({"status": "error", "message": "verifiers_json must decode to a JSON array."})
 
     checks: List[VerificationCheck] = []
     for idx, v in enumerate(raw_verifiers):
@@ -1580,12 +2591,18 @@ def run_benchmark_task(
         JSON string with run ID, status, and sandbox path.
     """
     _ensure_backend_ready()
-    found_bp = get_blueprint(blueprint_id)
+    try:
+        clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+        clean_task_id = validate_safe_slug_id(task_id, "task")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+
+    found_bp = _storage_get_blueprint(clean_bp_id)
     if not found_bp:
-        return json.dumps({"status": "error", "message": f"Blueprint `{blueprint_id}` not found."})
-    found_task = get_task(task_id)
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
+    found_task = get_task(clean_task_id)
     if not found_task:
-        return json.dumps({"status": "error", "message": f"Task `{task_id}` not found."})
+        return json.dumps({"status": "error", "message": f"Task `{clean_task_id}` not found."})
 
     harness_val = harness if harness in ["antigravity", "claude_code", "opencode"] else "antigravity"
     mode_val = mode if mode in ["simulated_benchmark", "headless", "interactive"] else "simulated_benchmark"
@@ -1593,8 +2610,8 @@ def run_benchmark_task(
     try:
         run_record = asyncio.run(
             start_execution_run(
-                architecture_id=blueprint_id,
-                task_id=task_id,
+                architecture_id=clean_bp_id,
+                task_id=clean_task_id,
                 harness=harness_val,  # type: ignore
                 mode=mode_val,  # type: ignore
                 custom_prompt_override=custom_prompt_override or None,

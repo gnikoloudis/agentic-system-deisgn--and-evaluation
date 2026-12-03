@@ -11,6 +11,27 @@ from app.utils.unicode import SanitizedBaseModel, sanitize_unicode_data
 
 HarnessType = Literal["claude_code", "antigravity", "opencode"]
 
+SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_safe_slug_id(raw_id: str, kind: str = "blueprint") -> str:
+    """Validate and normalize a blueprint or task slug ID to prevent path traversal."""
+    cleaned = raw_id.strip() if isinstance(raw_id, str) else ""
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or ":" in cleaned
+        or cleaned.endswith(".")
+        or not SAFE_SLUG_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"Invalid {kind} id {raw_id!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without path separators or '..'."
+        )
+    return cleaned
+
 
 class BlueprintMetadata(SanitizedBaseModel):
     id: str = Field(..., description="Unique slug identifier for the architecture blueprint")
@@ -19,6 +40,11 @@ class BlueprintMetadata(SanitizedBaseModel):
     description: str = Field(default="", description="Summary of the architecture topology and goal")
     tags: List[str] = Field(default_factory=list)
     author: str = Field(default="HarnessForge User")
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        return validate_safe_slug_id(v, kind="blueprint")
 
 
 class AgentPermissions(SanitizedBaseModel):
@@ -477,6 +503,38 @@ class AgentArchitecture(SanitizedBaseModel):
                 raise ValueError(f"Duplicate role id '{cleaned}' in blueprint roles.")
             seen_ids.add(cleaned)
             r.id = cleaned
+        return self
+
+    @model_validator(mode="after")
+    def validate_unique_agent_and_mcp_ids(self) -> "AgentArchitecture":
+        """Enforce non-empty, unique agent IDs (orchestrator + subagents) and top-level MCP server IDs."""
+        orch_id = (self.orchestrator.id or "").strip()
+        if not orch_id:
+            raise ValueError("Orchestrator id must be non-empty.")
+        self.orchestrator.id = orch_id
+
+        seen_subagents: set[str] = set()
+        for sa in self.subagents:
+            sa_id = (sa.id or "").strip()
+            if not sa_id:
+                raise ValueError("Subagent id must be non-empty.")
+            if sa_id == orch_id:
+                raise ValueError(f"Subagent id '{sa_id}' must be distinct from orchestrator id.")
+            if sa_id in seen_subagents:
+                raise ValueError(f"Duplicate subagent id '{sa_id}' in blueprint subagents.")
+            seen_subagents.add(sa_id)
+            sa.id = sa_id
+
+        seen_mcps: set[str] = set()
+        for srv in self.mcp_servers:
+            srv_id = (srv.id or "").strip()
+            if not srv_id:
+                raise ValueError("MCP server id must be non-empty.")
+            if srv_id in seen_mcps:
+                raise ValueError(f"Duplicate MCP server id '{srv_id}' in blueprint mcp_servers.")
+            seen_mcps.add(srv_id)
+            srv.id = srv_id
+
         return self
 
     @model_validator(mode="after")

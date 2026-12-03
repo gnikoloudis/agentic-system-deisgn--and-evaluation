@@ -786,6 +786,61 @@ def render_subagent_system_prompt_body(
     return "\n\n".join(sections) + "\n" if sections else ""
 
 
+def discover_and_inject_external_docs(compilation: CompilationResult, docs_path: Path) -> List[str]:
+    """Discover supported reference docs under `docs_path` and inject Section 7 into compiled rules and agents."""
+    resolved_docs = docs_path.resolve()
+    if not resolved_docs.exists() or not resolved_docs.is_dir():
+        return []
+
+    abs_docs: List[str] = []
+    rel_docs: List[str] = []
+    for doc_file in sorted(resolved_docs.rglob("*")):
+        if not doc_file.is_file():
+            continue
+        if doc_file.suffix.lower() not in (".md", ".txt", ".json", ".csv", ".yaml"):
+            continue
+        rel_posix = doc_file.relative_to(resolved_docs).as_posix()
+        if ".harness-eval" in rel_posix or ".opencode" in rel_posix:
+            continue
+        abs_docs.append(str(doc_file.resolve()).replace("\\", "/"))
+        rel_docs.append(rel_posix)
+
+    if not rel_docs:
+        return []
+
+    docs_root_posix = str(resolved_docs).replace("\\", "/")
+    manifest_lines = [
+        "",
+        "---",
+        "## 7. External Reference Documentation Directory (Authorized Read Access)",
+        f"- **External Documentation Root Path**: `{docs_root_posix}`",
+        "- **Access Rule**: All agents and subagents have `external_directory: allow` and `read: allow` permissions to read every file in this external folder.",
+        "- **Discovered Reference Documents**:",
+    ]
+    for dp in abs_docs[:40]:
+        manifest_lines.append(f"  - `{dp}`")
+    manifest_block = "\n".join(manifest_lines) + "\n"
+
+    for cf in compilation.files:
+        rel_path = cf.relative_path
+        is_target = (
+            rel_path in (
+                "AGENTS.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+                ".agent/rules/orchestrator.md",
+                ".agents/rules/orchestrator.md",
+            )
+            or rel_path.endswith("/rules/AGENTS.md")
+            or rel_path.startswith((".opencode/agent/", ".claude/agents/", ".agent/agents/", ".agents/agents/"))
+            or (rel_path.startswith(".agents/plugins/") and "/agents/" in rel_path)
+        )
+        if is_target:
+            cf.content = cf.content.rstrip() + "\n" + manifest_block
+
+    return sorted(rel_docs)
+
+
 class HarnessAdapter(ABC):
     """Abstract base compiler for translating an AgentArchitecture into native harness files."""
 

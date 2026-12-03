@@ -143,15 +143,21 @@ HarnessForge exposes its full multi-agent design, compilation, deployment, bench
 ### Exposed MCP Tools
 
 1. **`list_mcp_catalog`**: Returns auto-detected host MCP servers (`mcp.json`, etc.) alongside built-in presets (`sqlite`, `yahoofinance`, `code-graph`, `stitch`, `postgres`, `github`, `playwright`, `filesystem`).
-2. **`describe_and_build_system`**: Translates a plain-English description of an agentic system into a fully validated `AgentArchitecture` blueprint with assigned subagents, topology routing, and least-privilege MCP bindings.
-3. **`validate_and_save_blueprint`**: Commits and validates an architecture YAML blueprint to persistent storage.
-4. **`compile_and_deploy_system`**: Compiles an architecture for `antigravity`, `claude_code`, or `opencode` and deploys native configuration files (prompts, skills, rules, hooks, and `mcp.json`) directly into the target project workspace.
-5. **`create_benchmark_task`**: Authors an evaluation benchmark task with deterministic verifiers (pytest, file presence, regex assertions, BA/INVEST checks) and LLM judge rubrics.
-6. **`run_benchmark_task`**: Launches an automated benchmark execution run in an isolated sandbox or workspace.
-7. **`evaluate_workspace_deliverables`**: Computes the 4-layer scorecard (deterministic verifiers, trajectory adherence, judge rating) on deliverables generated in a workspace.
-8. **`get_advisor_recommendations`**: Generates AI Architecture Advisor diagnostic findings and `v2` YAML diff upgrades.
-9. **`inspect_blueprint`**: Reads full YAML and metadata for an existing architecture.
-10. **`list_blueprints_and_tasks`**: Lists all available blueprints and benchmark tasks in the repository.
+2. **`describe_and_build_system`**: Builds and persists (`save=True` by default, or `save=False` dry-run) a validated `AgentArchitecture` blueprint from a plain-English description or full custom specifications (`orchestrator_json`, `subagents_json`, `roles_json`, `skills_json`, `commands_json`, `hooks_json`, `edges_json`, `topology_json`, `blueprint_spec_json`) with strict independent/embedded MCP bindings.
+3. **`save_blueprint`**: Creates or upserts a blueprint directly from raw YAML (`blueprint_yaml`) or a structured dict/JSON spec (`blueprint_spec`), supporting `overwrite`, `previous_id` rename cleanup, layout preservation/auto-layout, and non-blocking warnings.
+4. **`update_blueprint`**: Applies partial JSON/dict (`patch_spec`) or YAML (`patch_yaml`) patches to an existing saved blueprint with deep-merge support and optional `merge_lists_by_id=True` for `subagents`, `roles`, `skills`, `commands`, `hooks`, and `mcp_servers`.
+5. **`delete_blueprint`**: Deletes a persisted blueprint YAML file safely after slug validation.
+6. **`validate_and_save_blueprint`**: Validates and persists a blueprint YAML or structured JSON spec (`blueprint_yaml` / `blueprint_spec`) to persistent storage.
+7. **`upsert_blueprint_mcp_server`**: Adds or updates an `independent` (shared) or per-agent `embedded` (private) MCP server in a saved blueprint.
+8. **`convert_blueprint_mcp_scope`**: Converts an MCP server between `independent` and `embedded` ownership scopes with collision disambiguation and `keep_shared_copy` cloning support.
+9. **`remove_blueprint_mcp_server`**: Removes or detaches an `independent` or `embedded` MCP server from a saved blueprint.
+10. **`compile_and_deploy_system`**: Compiles a persisted `blueprint_id` or inline `blueprint_yaml`/`blueprint_spec` for `antigravity`, `claude_code`, or `opencode`, optionally injecting `external_docs_dir` Section 7 manifests, and deploys native configuration files into the target workspace.
+11. **`create_benchmark_task`**: Authors an evaluation benchmark task with deterministic verifiers (pytest, file presence, regex assertions, BA/INVEST checks) and LLM judge rubrics.
+12. **`run_benchmark_task`**: Launches an automated benchmark execution run in an isolated sandbox or workspace.
+13. **`evaluate_workspace_deliverables`**: Computes the 4-layer scorecard (deterministic verifiers, trajectory adherence, judge rating) on deliverables generated in a workspace.
+14. **`get_advisor_recommendations`**: Generates AI Architecture Advisor diagnostic findings and `v2` YAML diff upgrades.
+15. **`inspect_blueprint`**: Reads full YAML, parsed schema (`blueprint`), and metadata for an existing architecture.
+16. **`list_blueprints_and_tasks`**: Lists all available blueprints and benchmark tasks in the repository.
 
 ### MCP Configuration
 
