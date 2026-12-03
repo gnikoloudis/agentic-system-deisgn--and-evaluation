@@ -37,6 +37,7 @@ def analyze_trajectory_and_topology(
     handoffs_count = 0
     seen_read_paths: Set[str] = set()
     redundant_reads_count = 0
+    has_deterministic_tool_exec = False
 
     visited_subagents: List[str] = []
     traversed_edges: List[Dict[str, object]] = []
@@ -89,6 +90,8 @@ def analyze_trajectory_and_topology(
             nb.invocations += 1
             handoffs_count += 1
             visited_subagents.append(ag_id)
+            if any(kw in ag_id.lower() for kw in ("harness", "verif", "test", "gate")):
+                has_deterministic_tool_exec = True
             traversed_edges.append(
                 {
                     "source": previous_agent,
@@ -101,6 +104,8 @@ def analyze_trajectory_and_topology(
         elif ev.event_type == "SubagentStop":
             previous_agent = blueprint.orchestrator.id
         elif ev.event_type in ("PreToolUse", "PostToolUse"):
+            if (ev.tool_name or "").lower() in ("bash", "run_command", "shell", "terminal", "exec"):
+                has_deterministic_tool_exec = True
             if ev.event_type == "PreToolUse":
                 nb.tool_calls += 1
                 total_tool_calls += 1
@@ -144,11 +149,89 @@ def analyze_trajectory_and_topology(
     skipped_required = max(0, expected_edges_total - expected_edges_traversed)
 
     defined_targets = {e.target for e in workflow_edges}
+    if any(
+        e.target == blueprint.orchestrator.id and e.edge_type in ("return", "peer", "gate_escalate", "artifact")
+        for e in workflow_edges
+    ):
+        defined_targets.add(blueprint.orchestrator.id)
     unplanned_transitions = sum(1 for sa_id in visited_subagents if defined_targets and sa_id not in defined_targets)
     loop_iterations = max(0, len(visited_subagents) - len(visited_set))
 
+    pattern = blueprint.topology.pattern
+    p_cfg = blueprint.topology.pattern_config
+    pattern_warnings: List[str] = []
+    pattern_adherence_penalties = 0
+    pattern_efficiency_penalty = 0.0
+
+    if pattern == "swarm-p2p":
+        if p_cfg.deadlock_guard and handoffs_count > p_cfg.max_peer_handoffs:
+            pattern_adherence_penalties += handoffs_count - p_cfg.max_peer_handoffs
+            pattern_warnings.append(
+                f"Swarm peer handoff cap exceeded: {handoffs_count} > max_peer_handoffs ({p_cfg.max_peer_handoffs})."
+            )
+        seq = [blueprint.orchestrator.id, *visited_subagents]
+        has_abab = any(
+            seq[i] == seq[i + 2] and seq[i + 1] == seq[i + 3] and seq[i] != seq[i + 1]
+            for i in range(max(0, len(seq) - 3))
+        )
+        if has_abab:
+            pattern_efficiency_penalty += 0.12
+            pattern_warnings.append(
+                "Detected ABAB ping-pong peer handoff oscillation in swarm-p2p trajectory."
+            )
+    elif pattern == "gated-verification":
+        if loop_iterations > p_cfg.max_iterations:
+            pattern_adherence_penalties += loop_iterations - p_cfg.max_iterations
+            pattern_warnings.append(
+                f"Gated verification exceeded max_iterations ({loop_iterations} > {p_cfg.max_iterations}); "
+                f"escalation to `{p_cfg.escalation_target}` required."
+            )
+    elif pattern == "debate-consensus":
+        judge_ids = {sa.id for sa in blueprint.subagents if "judge" in sa.id.lower()}
+        if judge_ids and events and not (judge_ids & visited_set):
+            pattern_adherence_penalties += 1
+            pattern_warnings.append(
+                f"Debate consensus run did not reach Consensus Judge ({', '.join(sorted(judge_ids))})."
+            )
+        if loop_iterations > p_cfg.max_debate_rounds:
+            pattern_adherence_penalties += loop_iterations - p_cfg.max_debate_rounds
+            pattern_warnings.append(
+                f"Debate consensus exceeded max_debate_rounds ({loop_iterations} > {p_cfg.max_debate_rounds})."
+            )
+    elif pattern == "neuro-symbolic":
+        if events and not has_deterministic_tool_exec:
+            pattern_adherence_penalties += 1
+            pattern_warnings.append(
+                "Neuro-symbolic run completed without deterministic harness/shell verification signals."
+            )
+        if loop_iterations > p_cfg.max_repair_cycles:
+            pattern_adherence_penalties += loop_iterations - p_cfg.max_repair_cycles
+            pattern_warnings.append(
+                f"Neuro-symbolic repair cycles exceeded max_repair_cycles ({loop_iterations} > {p_cfg.max_repair_cycles})."
+            )
+    elif pattern == "artifact-only-pipeline":
+        req_stages = [e.target for e in required_subagent_edges]
+        first_pos: Dict[str, int] = {}
+        for idx_v, sa_id in enumerate(visited_subagents):
+            if sa_id not in first_pos:
+                first_pos[sa_id] = idx_v
+        out_of_order = False
+        for i in range(len(req_stages)):
+            for j in range(i + 1, len(req_stages)):
+                a, b = req_stages[i], req_stages[j]
+                if a in first_pos and b in first_pos and first_pos[a] > first_pos[b]:
+                    out_of_order = True
+                    break
+            if out_of_order:
+                break
+        if out_of_order:
+            pattern_adherence_penalties += 1
+            pattern_warnings.append(
+                "Artifact-only pipeline stages executed out of sequential order."
+            )
+
     denominator = max(1, handoffs_count + expected_edges_total + topology_violations_blocked)
-    penalties = unplanned_transitions + topology_violations_blocked + skipped_required
+    penalties = unplanned_transitions + topology_violations_blocked + skipped_required + pattern_adherence_penalties
     topology_adherence_score = round(max(0.0, min(1.0, 1.0 - (penalties / denominator))), 3)
 
     tool_retry_rate_pct = round((failed_tool_calls / total_tool_calls) * 100.0, 1) if total_tool_calls > 0 else 0.0
@@ -157,11 +240,12 @@ def analyze_trajectory_and_topology(
         (failed_tool_calls * 0.08)
         + (redundant_reads_count * 0.04)
         + (max(0.0, budget_turn_ratio - 1.0) * 0.3)
+        + pattern_efficiency_penalty
     )
     efficiency_score = round(max(0.1, min(1.0, 1.0 - efficiency_penalty)), 3)
 
     # Generate diagnostic bottleneck warnings
-    bottleneck_warnings: List[str] = []
+    bottleneck_warnings: List[str] = list(pattern_warnings)
     if not blueprint.subagents:
         bottleneck_warnings.append(
             "Single-agent topology (`solo`): Root orchestrator performed planning, editing, and verification in one shared context window without an independent Verifier subagent."

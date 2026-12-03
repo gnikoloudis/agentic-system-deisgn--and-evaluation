@@ -45,13 +45,16 @@ from app.mcp.catalog import (
     get_mcp_presets,
     resolve_mcp_spec,
 )
+from app.patterns import build_blueprint_from_pattern, list_pattern_definitions
 from app.runner.executor import start_execution_run
 from app.schemas.blueprint import (
     AgentArchitecture,
     BlueprintMetadata,
+    CANONICAL_TOPOLOGY_PATTERNS,
     CommandSpec,
     HarnessType,
     HookSpec,
+    LEGACY_TOPOLOGY_PATTERNS,
     MCPServerSpec,
     NodePosition,
     OrchestratorSpec,
@@ -61,6 +64,7 @@ from app.schemas.blueprint import (
     TopologyEdge,
     TopologySpec,
     VisualLayout,
+    compact_pattern_config_dict,
     validate_safe_slug_id,
 )
 from app.schemas.evaluation import RunMode
@@ -73,10 +77,12 @@ mcp_server = FastMCP(
     instructions=(
         "HarnessForge MCP Server: Author, save, patch, delete, compile, deploy, benchmark, and evaluate "
         "multi-agent architectures for Claude Code, Antigravity, and OpenCode with native MCP integration. "
-        "Tools include `save_blueprint`, `update_blueprint`, `delete_blueprint`, `validate_and_save_blueprint`, "
-        "custom-architecture `describe_and_build_system` (supporting custom orchestrator, subagents, roles, skills, "
-        "commands, hooks, edges, independent & embedded MCPs with save=True persistence by default), and "
-        "`compile_and_deploy_system` (supporting blueprint_id or inline YAML/spec plus external_docs_dir)."
+        "Tools include `list_architecture_patterns` (returning the 7 canonical patterns: orchestrator-workers, "
+        "gated-verification, planner-worker, artifact-only-pipeline, swarm-p2p, debate-consensus, neuro-symbolic), "
+        "`save_blueprint`, `update_blueprint`, `delete_blueprint`, `validate_and_save_blueprint`, "
+        "custom-architecture `describe_and_build_system` (supporting canonical & classic patterns, pattern_config_json, "
+        "custom orchestrator, subagents, roles, skills, commands, hooks, edges, independent & embedded MCPs with save=True "
+        "persistence by default), and `compile_and_deploy_system` (supporting blueprint_id or inline YAML/spec plus external_docs_dir)."
     ),
 )
 
@@ -645,6 +651,34 @@ def _save_blueprint_impl(
 
 
 @mcp_server.tool()
+def list_architecture_patterns() -> str:
+    """List the 7 canonical agentic architecture patterns with trade-offs, capabilities, and default configs.
+
+    Returns:
+        JSON string describing all 7 canonical patterns and their default pattern_config parameters.
+    """
+    _ensure_backend_ready()
+    canonical = list_pattern_definitions(include_legacy=False)
+    patterns_out = [
+        {
+            "id": p.id,
+            "name": p.name,
+            "category": p.category,
+            "tagline": p.tagline,
+            "summary": p.summary,
+            "control_topology": p.control_topology,
+            "communication_mechanism": p.communication_mechanism,
+            "core_strength": p.core_strength,
+            "key_tradeoff": p.key_tradeoff,
+            "capability_pills": p.capability_pills,
+            "default_pattern_config": compact_pattern_config_dict(p.id, p.default_pattern_config),
+        }
+        for p in canonical
+    ]
+    return json.dumps({"count": len(patterns_out), "patterns": patterns_out}, indent=2)
+
+
+@mcp_server.tool()
 def list_mcp_catalog(workspace_dir: str = "") -> str:
     """List all available MCP server presets and host-detected MCP servers.
 
@@ -932,17 +966,20 @@ def describe_and_build_system(
     tags_json: Union[List[str], str] = "",
     visual_layout_json: Union[Dict[str, Any], str] = "",
     save: bool = True,
+    pattern_config_json: Union[Dict[str, Any], str] = "",
 ) -> str:
     """Design and build a HarnessForge AgentArchitecture blueprint from a description or full custom specification.
 
-    Supports both natural-language template scaffolding and full custom multi-agent systems (custom orchestrator,
-    subagents, roles, skills, commands, hooks, topology edges, and independent/embedded MCP servers). By default
-    (`save=True`), persists the validated blueprint directly to disk so it can be immediately inspected or compiled.
+    Supports canonical pattern scaffolding (`orchestrator-workers`, `gated-verification`, `planner-worker`,
+    `artifact-only-pipeline`, `swarm-p2p`, `debate-consensus`, `neuro-symbolic`), classic template scaffolding,
+    and full custom multi-agent systems (custom orchestrator, subagents, roles, skills, commands, hooks,
+    topology edges, pattern_config_json, and independent/embedded MCP servers). By default (`save=True`),
+    persists the validated blueprint directly to disk so it can be immediately inspected or compiled.
 
     Args:
         description: Plain-English description of the multi-agent system, its purpose, roles, and workflow.
         target_harness: Primary target harness ('antigravity', 'claude_code', or 'opencode').
-        topology_pattern: Workflow pattern ('generator-verifier-loop', 'sequential-pipeline', 'parallel-swarm', 'router-dispatcher', 'hierarchical-custom', 'solo').
+        topology_pattern: Workflow pattern (7 canonical patterns or 6 classic patterns).
         mcp_servers: Comma-separated list of independent MCP server IDs (e.g. 'code-graph, sqlite, yahoofinance').
         system_id: Optional safe slug ID for the architecture. If empty, derived from description/spec.
         system_name: Optional human-readable name for the architecture.
@@ -965,6 +1002,7 @@ def describe_and_build_system(
         tags_json: Optional list/JSON array of tag strings.
         visual_layout_json: Optional VisualLayout dict/JSON (`{"nodes": {...}}`).
         save: Persist the blueprint to disk when True (default); run in-memory dry-run when False.
+        pattern_config_json: Optional PatternConfig overrides dict/JSON for canonical/classic pattern capabilities.
 
     Returns:
         JSON string containing status, persistence info, blueprint metadata, MCP summaries, warnings, and YAML.
@@ -992,6 +1030,7 @@ def describe_and_build_system(
         topology_override = _parse_json_or_obj(topology_json, "topology_json", (dict,))
         tags_override = _parse_json_or_obj(tags_json, "tags_json", (list,))
         layout_override = _parse_json_or_obj(visual_layout_json, "visual_layout_json", (dict,))
+        pattern_config_override = _parse_json_or_obj(pattern_config_json, "pattern_config_json", (dict,))
         raw_indep_primary = _parse_json_or_obj(
             independent_mcp_servers_json, "independent_mcp_servers_json", (dict, list)
         )
@@ -1121,396 +1160,449 @@ def describe_and_build_system(
         topo_raw = _deep_merge_dicts(topo_raw, topology_override)
 
     valid_topology_patterns = [
-        "solo",
-        "sequential-pipeline",
-        "generator-verifier-loop",
-        "parallel-swarm",
-        "router-dispatcher",
-        "hierarchical-custom",
+        *LEGACY_TOPOLOGY_PATTERNS,
+        *CANONICAL_TOPOLOGY_PATTERNS,
     ]
     if "pattern" in topo_raw and topo_raw["pattern"]:
         pattern_val = str(topo_raw["pattern"])
     else:
         pattern_val = topology_pattern if topology_pattern in valid_topology_patterns else "generator-verifier-loop"
 
-    # Build subagents list (custom spec, solo empty, or legacy 4-template heuristics)
-    raw_subagents_spec: Optional[List[Any]] = None
-    if subagents_override is not None:
-        raw_subagents_spec = subagents_override
-    elif isinstance(base_spec.get("subagents"), list):
-        raw_subagents_spec = base_spec["subagents"]
+    merged_pattern_cfg: Dict[str, Any] = (
+        copy.deepcopy(topo_raw.get("pattern_config"))
+        if isinstance(topo_raw.get("pattern_config"), dict)
+        else {}
+    )
+    if pattern_config_override is not None:
+        merged_pattern_cfg = _deep_merge_dicts(merged_pattern_cfg, pattern_config_override)
 
-    if raw_subagents_spec is not None:
-        subagent_dicts: List[Dict[str, Any]] = []
-        for sa_item in raw_subagents_spec:
-            if not isinstance(sa_item, dict):
+    if pattern_val in CANONICAL_TOPOLOGY_PATTERNS and not has_custom_spec:
+        try:
+            blueprint = build_blueprint_from_pattern(
+                pattern_id=pattern_val,
+                blueprint_id=clean_id,
+                name=display_name,
+                description=effective_desc or None,
+                target_harness=target_harness,  # type: ignore[arg-type]
+                pattern_config_overrides=merged_pattern_cfg or None,
+                version=effective_version,
+            )
+        except (ValidationError, ValueError) as exc:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Canonical pattern scaffolding failed: {exc}",
+                    "errors": _format_validation_errors(exc),
+                }
+            )
+        if enforcement_mode and enforcement_mode != blueprint.topology.enforcement_mode:
+            blueprint.topology.enforcement_mode = enforcement_mode  # type: ignore[assignment]
+        if tags_override is not None:
+            blueprint.metadata.tags = [str(t).strip() for t in tags_override if str(t).strip()]
+        elif requested_mcps and "mcp" not in blueprint.metadata.tags:
+            blueprint.metadata.tags.append("mcp")
+        if base_top_mcps:
+            try:
+                blueprint.mcp_servers = [MCPServerSpec.model_validate(m) for m in base_top_mcps]
+                if not explicit_assigned_agents and requested_mcps:
+                    for mid in requested_mcps:
+                        if mid not in blueprint.orchestrator.mcp_servers:
+                            blueprint.orchestrator.mcp_servers.append(mid)
+                        for sa in blueprint.subagents:
+                            if mid not in sa.mcp_servers:
+                                sa.mcp_servers.append(mid)
+            except (ValidationError, ValueError) as exc:
                 return json.dumps(
                     {
                         "status": "error",
-                        "message": "Each subagent entry must be an object.",
-                        "errors": [{"loc": ["subagents"], "msg": "Each subagent entry must be an object.", "type": "type_error"}],
+                        "message": f"Invalid MCP server configuration: {exc}",
+                        "errors": _format_validation_errors(exc),
                     }
                 )
-            sa_dict = copy.deepcopy(sa_item)
-            sa_model = str(sa_dict.get("model") or "coding").strip() or "coding"
-            sa_dict.setdefault("model", sa_model)
-            if "harness_models" not in sa_dict and sa_model in harness_tier_defaults:
-                sa_dict["harness_models"] = {target_harness: harness_tier_defaults[sa_model]}
-            subagent_dicts.append(sa_dict)
-    elif pattern_val == "solo":
-        subagent_dicts = []
+        if layout_override is not None and isinstance(layout_override.get("nodes"), dict):
+            for k, v in layout_override["nodes"].items():
+                blueprint.visual_layout.nodes[str(k)] = NodePosition.model_validate(v)
+        raw_edges_for_warnings = None
     else:
-        desc_lower = effective_desc.lower()
-        is_financial = any(m in requested_mcps for m in ["sqlite", "yahoofinance"]) or "financial" in desc_lower
-        is_tdd = "tdd" in desc_lower or "test-driven" in desc_lower or "user story" in desc_lower
-        is_security = (
-            "security" in desc_lower
-            or "bugfix" in desc_lower
-            or "triage" in desc_lower
-            or "code-graph" in requested_mcps
-        )
+        # Build subagents list (custom spec, solo empty, or legacy 4-template heuristics)
+        raw_subagents_spec: Optional[List[Any]] = None
+        if subagents_override is not None:
+            raw_subagents_spec = subagents_override
+        elif isinstance(base_spec.get("subagents"), list):
+            raw_subagents_spec = base_spec["subagents"]
 
-        if is_financial:
-            template_subagents = [
-                SubagentSpec(
-                    id="market_data_collector",
-                    name="Market Data & News Ingestion Analyst",
-                    role="Uses yahoofinance and sqlite MCPs to fetch ticker history, earnings reports, and historical news.",
-                    model="coding",
-                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                    system_prompt="Fetch stock price history, company metrics, and recent news articles via Yahoo Finance and SQLite MCP tools. Never fabricate financial data.",
-                    tools=["read", "grep", "glob"],
-                    mcp_servers=[m for m in requested_mcps if m in ["sqlite", "yahoofinance"]],
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": True},
-                    max_turns=15,
-                ),
-                SubagentSpec(
-                    id="correlation_analyst",
-                    name="Financial Correlation & Anomaly Analyst",
-                    role="Correlates historical price movements with news sentiment and macro events, storing findings in SQLite.",
-                    model="reasoning",
-                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                    system_prompt="Analyze ingested financial data for anomalies and correlations with published news. Formulate structured insight tables and charts.",
-                    tools=["read", "write", "edit", "grep"],
-                    mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                    max_turns=20,
-                ),
-                SubagentSpec(
-                    id="report_qa_auditor",
-                    name="Financial Report QA & Verification Auditor",
-                    role="Verifies calculations, source citations, and outputs against deterministic accuracy checks.",
-                    model="reasoning",
-                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                    system_prompt="Audit all generated financial findings. Verify numbers against SQLite queries and confirm zero hallucinated tickers.",
-                    tools=["read", "bash"],
-                    mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
-                    permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
-                    max_turns=12,
-                ),
-            ]
-        elif is_tdd:
-            template_subagents = [
-                SubagentSpec(
-                    id="test_suite_author",
-                    name="TDD Test Suite Author (Red Phase)",
-                    role="Reads user stories and acceptance criteria, then drafts comprehensive pytest suites before implementation begins.",
-                    model="coding",
-                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                    system_prompt="Write comprehensive, failing unit and integration tests based on the user story acceptance criteria. Strictly follow TDD Red Phase.",
-                    tools=["read", "write", "edit", "grep", "glob"],
-                    mcp_servers=[m for m in requested_mcps if m != "stitch"],
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                    max_turns=15,
-                ),
-                SubagentSpec(
-                    id="feature_developer",
-                    name="Feature Implementation Developer (Green Phase)",
-                    role="Implements minimal clean code to make all test cases pass without modifying the tests.",
-                    model="coding",
-                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                    system_prompt="Implement the requested functions and classes to pass all authored tests. Do not touch test files.",
-                    tools=["read", "write", "edit", "grep", "glob"],
-                    mcp_servers=[m for m in requested_mcps if m != "stitch"],
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                    max_turns=25,
-                ),
-                SubagentSpec(
-                    id="refactor_and_verifier",
-                    name="TDD Refactorer & Coverage Verifier (Refactor Phase)",
-                    role="Runs pytest suites, audits code coverage, refactors code for cleanliness, and validates final pass verdict.",
-                    model="reasoning",
-                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                    system_prompt="Run pytest -v inside the sandbox, verify 100% test pass rate and high coverage, and refactor for maintainability.",
-                    tools=["read", "write", "edit", "bash"],
-                    mcp_servers=[m for m in requested_mcps],
-                    permissions={"allow_shell": True, "allow_write": True, "allow_network": False},
-                    max_turns=15,
-                ),
-            ]
-        elif is_security:
-            template_subagents = [
-                SubagentSpec(
-                    id="code_graph_architect",
-                    name="Codebase AST & Impact Auditor",
-                    role="Uses code-graph MCP to inspect AST nodes, call graphs, and dead code to locate vulnerable entrypoints.",
-                    model="reasoning",
-                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                    system_prompt="Inspect the codebase using code-graph MCP tools. Map function call trees, data flow, and identify vulnerability blast radius.",
-                    tools=["read", "grep", "glob"],
-                    mcp_servers=[m for m in requested_mcps if m == "code-graph"],
-                    permissions={"allow_shell": False, "allow_write": False, "allow_network": False},
-                    max_turns=15,
-                ),
-                SubagentSpec(
-                    id="security_patch_engineer",
-                    name="Security Patch & Bugfix Engineer",
-                    role="Applies targeted, least-intrusive patches to fix identified security vulnerabilities and bugs.",
-                    model="coding",
-                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                    system_prompt="Implement precise security patches and bugfixes. Ensure no regressions in existing functionality.",
-                    tools=["read", "write", "edit", "grep", "glob"],
-                    mcp_servers=[m for m in requested_mcps if m == "code-graph"],
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                    max_turns=20,
-                ),
-                SubagentSpec(
-                    id="regression_security_verifier",
-                    name="Regression & Static Audit Verifier",
-                    role="Executes pytest suites, AST validation, and security regression checks to ensure zero vulnerabilities remain.",
-                    model="reasoning",
-                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                    system_prompt="Run pytest -v, execute AST static checks, and verify that the security issue is resolved with zero side effects.",
-                    tools=["read", "bash"],
-                    mcp_servers=[m for m in requested_mcps if m == "code-graph"],
-                    permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
-                    max_turns=12,
-                ),
-            ]
-        else:
-            template_subagents = [
-                SubagentSpec(
-                    id="specialist_investigator",
-                    name="Domain Specialist & Investigator",
-                    role="Explores requirements, analyzes inputs, and utilizes assigned MCP servers.",
-                    model="coding",
-                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                    system_prompt="Investigate inputs and utilize assigned MCP tools to formulate the core plan.",
-                    tools=["read", "grep", "glob"],
-                    mcp_servers=requested_mcps,
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                    max_turns=15,
-                ),
-                SubagentSpec(
-                    id="implementation_specialist",
-                    name="Implementation Specialist",
-                    role="Executes the planned changes with write access.",
-                    model="coding",
-                    harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
-                    system_prompt="Implement deliverables accurately according to the plan.",
-                    tools=["read", "write", "edit", "grep", "glob"],
-                    mcp_servers=requested_mcps,
-                    permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
-                    max_turns=20,
-                ),
-                SubagentSpec(
-                    id="quality_verifier",
-                    name="Quality & Test Verifier",
-                    role="Validates outputs and runs verification checks.",
-                    model="reasoning",
-                    harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
-                    system_prompt="Audit deliverables and execute verification tests to ensure quality.",
-                    tools=["read", "bash"],
-                    mcp_servers=requested_mcps,
-                    permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
-                    max_turns=12,
-                ),
-            ]
-        subagent_dicts = [sa.model_dump(mode="python") for sa in template_subagents]
-
-    # Build orchestrator dict
-    base_orch_raw: Dict[str, Any] = (
-        copy.deepcopy(base_spec.get("orchestrator")) if isinstance(base_spec.get("orchestrator"), dict) else {}
-    )
-    if orch_override is not None:
-        base_orch_raw = _deep_merge_dicts(base_orch_raw, orch_override)
-
-    if has_custom_spec:
-        orch_id_val = (
-            orchestrator_id.strip()
-            or str(base_orch_raw.get("id") or "").strip()
-            or "root_orchestrator"
-        )
-        default_sub_summary = "\n".join(
-            f"{i + 1}. Delegate to `{sa.get('id', f'subagent_{i+1}')}`: {sa.get('role', '')}"
-            for i, sa in enumerate(subagent_dicts)
-        )
-        default_orch_prompt = (
-            f"You are the Lead Orchestrator for {display_name}.\n"
-            + (f"Description: {effective_desc}\n" if effective_desc else "")
-            + (f"Delegate across specialist subagents:\n{default_sub_summary}\n" if default_sub_summary else "")
-        ).strip()
-        orch_model_val = str(base_orch_raw.get("model") or "default").strip() or "default"
-        orch_dict: Dict[str, Any] = {
-            "id": orch_id_val,
-            "name": base_orch_raw.get("name") or f"{display_name} Lead Orchestrator",
-            "role": base_orch_raw.get("role") or f"Leads and coordinates the {display_name} pipeline across subagents.",
-            "model": orch_model_val,
-            "harness_models": (
-                base_orch_raw["harness_models"]
-                if "harness_models" in base_orch_raw
-                else {target_harness: default_orch_models.get(target_harness, "default")}
-            ),
-            "system_prompt": base_orch_raw.get("system_prompt") or default_orch_prompt,
-            "tools": base_orch_raw["tools"] if "tools" in base_orch_raw else ["read", "grep", "glob", "subagent"],
-            "mcp_servers": base_orch_raw["mcp_servers"] if "mcp_servers" in base_orch_raw else [],
-            "embedded_mcp_servers": base_orch_raw.get("embedded_mcp_servers", []),
-            "permissions": base_orch_raw.get("permissions") or {"allow_shell": False, "allow_write": False, "allow_network": False},
-            "budgets": base_orch_raw.get("budgets") or {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
-        }
-    else:
-        orch_id_val = f"{clean_id.replace('-', '_')}_orchestrator"
-        orch_dict = {
-            "id": orch_id_val,
-            "name": f"{display_name} Lead Orchestrator",
-            "role": f"Leads and coordinates the {display_name} pipeline across subagents.",
-            "model": "default",
-            "harness_models": {target_harness: default_orch_models.get(target_harness, "default")},
-            "system_prompt": (
-                f"You are the Lead Orchestrator for {display_name}.\n"
-                f"Description: {effective_desc}\n"
-                + (
-                    "Delegate in strict sequence to your specialist subagents:\n"
-                    + "\n".join(
-                        f"{i + 1}. Delegate to `{sa['id']}`: {sa.get('role', '')}"
-                        for i, sa in enumerate(subagent_dicts)
+        if raw_subagents_spec is not None:
+            subagent_dicts: List[Dict[str, Any]] = []
+            for sa_item in raw_subagents_spec:
+                if not isinstance(sa_item, dict):
+                    return json.dumps(
+                        {
+                            "status": "error",
+                            "message": "Each subagent entry must be an object.",
+                            "errors": [{"loc": ["subagents"], "msg": "Each subagent entry must be an object.", "type": "type_error"}],
+                        }
                     )
-                    + "\nEnsure all deliverables pass verification checks before declaring completion."
-                    if subagent_dicts
-                    else "Execute the requested task directly and verify all outputs before declaring completion."
-                )
-            ),
-            "tools": ["read", "grep", "glob", "subagent"],
-            "mcp_servers": requested_mcps[:1] if requested_mcps else [],
-            "embedded_mcp_servers": [],
-            "permissions": {"allow_shell": False, "allow_write": False, "allow_network": False},
-            "budgets": {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
-        }
-
-    roles_list = roles_override if roles_override is not None else (base_spec.get("roles") if "roles" in base_spec else [])
-    skills_list = skills_override if skills_override is not None else (base_spec.get("skills") if "skills" in base_spec else [])
-    commands_list = commands_override if commands_override is not None else (base_spec.get("commands") if "commands" in base_spec else [])
-    hooks_list = hooks_override if hooks_override is not None else (base_spec.get("hooks") if "hooks" in base_spec else [])
-
-    if tags_override is not None:
-        tags_list = [str(t).strip() for t in tags_override if str(t).strip()]
-    elif isinstance(base_meta.get("tags"), list):
-        tags_list = [str(t).strip() for t in base_meta["tags"] if str(t).strip()]
-    else:
-        tags_list = [target_harness, "mcp", pattern_val]
-
-    # Topology edges (explicit or auto-generated only when omitted)
-    explicit_edges_raw: Optional[List[Any]] = None
-    if edges_override is not None:
-        explicit_edges_raw = edges_override
-    elif isinstance(topo_raw.get("edges"), list):
-        explicit_edges_raw = list(topo_raw["edges"])
-
-    raw_edges_for_warnings = copy.deepcopy(explicit_edges_raw) if explicit_edges_raw is not None else None
-
-    if explicit_edges_raw is not None:
-        edges_payload = explicit_edges_raw
-    else:
-        auto_edges: List[Dict[str, Any]] = []
-        if subagent_dicts:
-            first_sa = subagent_dicts[0]
-            auto_edges.append(
-                {
-                    "id": f"edge_orch_to_{first_sa['id']}",
-                    "source": orch_dict["id"],
-                    "target": first_sa["id"],
-                    "condition": "Step 1: Ingest and analyze domain requirements",
-                    "order": 1,
-                    "required": True,
-                    "max_loops": 1,
-                }
+                sa_dict = copy.deepcopy(sa_item)
+                sa_model = str(sa_dict.get("model") or "coding").strip() or "coding"
+                sa_dict.setdefault("model", sa_model)
+                if "harness_models" not in sa_dict and sa_model in harness_tier_defaults:
+                    sa_dict["harness_models"] = {target_harness: harness_tier_defaults[sa_model]}
+                subagent_dicts.append(sa_dict)
+        elif pattern_val == "solo":
+            subagent_dicts = []
+        else:
+            desc_lower = effective_desc.lower()
+            is_financial = any(m in requested_mcps for m in ["sqlite", "yahoofinance"]) or "financial" in desc_lower
+            is_tdd = "tdd" in desc_lower or "test-driven" in desc_lower or "user story" in desc_lower
+            is_security = (
+                "security" in desc_lower
+                or "bugfix" in desc_lower
+                or "triage" in desc_lower
+                or "code-graph" in requested_mcps
             )
-            for i in range(len(subagent_dicts) - 1):
-                src_sa = subagent_dicts[i]
-                tgt_sa = subagent_dicts[i + 1]
+
+            if is_financial:
+                template_subagents = [
+                    SubagentSpec(
+                        id="market_data_collector",
+                        name="Market Data & News Ingestion Analyst",
+                        role="Uses yahoofinance and sqlite MCPs to fetch ticker history, earnings reports, and historical news.",
+                        model="coding",
+                        harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                        system_prompt="Fetch stock price history, company metrics, and recent news articles via Yahoo Finance and SQLite MCP tools. Never fabricate financial data.",
+                        tools=["read", "grep", "glob"],
+                        mcp_servers=[m for m in requested_mcps if m in ["sqlite", "yahoofinance"]],
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": True},
+                        max_turns=15,
+                    ),
+                    SubagentSpec(
+                        id="correlation_analyst",
+                        name="Financial Correlation & Anomaly Analyst",
+                        role="Correlates historical price movements with news sentiment and macro events, storing findings in SQLite.",
+                        model="reasoning",
+                        harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                        system_prompt="Analyze ingested financial data for anomalies and correlations with published news. Formulate structured insight tables and charts.",
+                        tools=["read", "write", "edit", "grep"],
+                        mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                        max_turns=20,
+                    ),
+                    SubagentSpec(
+                        id="report_qa_auditor",
+                        name="Financial Report QA & Verification Auditor",
+                        role="Verifies calculations, source citations, and outputs against deterministic accuracy checks.",
+                        model="reasoning",
+                        harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                        system_prompt="Audit all generated financial findings. Verify numbers against SQLite queries and confirm zero hallucinated tickers.",
+                        tools=["read", "bash"],
+                        mcp_servers=[m for m in requested_mcps if m in ["sqlite"]],
+                        permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
+                        max_turns=12,
+                    ),
+                ]
+            elif is_tdd:
+                template_subagents = [
+                    SubagentSpec(
+                        id="test_suite_author",
+                        name="TDD Test Suite Author (Red Phase)",
+                        role="Reads user stories and acceptance criteria, then drafts comprehensive pytest suites before implementation begins.",
+                        model="coding",
+                        harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                        system_prompt="Write comprehensive, failing unit and integration tests based on the user story acceptance criteria. Strictly follow TDD Red Phase.",
+                        tools=["read", "write", "edit", "grep", "glob"],
+                        mcp_servers=[m for m in requested_mcps if m != "stitch"],
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                        max_turns=15,
+                    ),
+                    SubagentSpec(
+                        id="feature_developer",
+                        name="Feature Implementation Developer (Green Phase)",
+                        role="Implements minimal clean code to make all test cases pass without modifying the tests.",
+                        model="coding",
+                        harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                        system_prompt="Implement the requested functions and classes to pass all authored tests. Do not touch test files.",
+                        tools=["read", "write", "edit", "grep", "glob"],
+                        mcp_servers=[m for m in requested_mcps if m != "stitch"],
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                        max_turns=25,
+                    ),
+                    SubagentSpec(
+                        id="refactor_and_verifier",
+                        name="TDD Refactorer & Coverage Verifier (Refactor Phase)",
+                        role="Runs pytest suites, audits code coverage, refactors code for cleanliness, and validates final pass verdict.",
+                        model="reasoning",
+                        harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                        system_prompt="Run pytest -v inside the sandbox, verify 100% test pass rate and high coverage, and refactor for maintainability.",
+                        tools=["read", "write", "edit", "bash"],
+                        mcp_servers=[m for m in requested_mcps],
+                        permissions={"allow_shell": True, "allow_write": True, "allow_network": False},
+                        max_turns=15,
+                    ),
+                ]
+            elif is_security:
+                template_subagents = [
+                    SubagentSpec(
+                        id="code_graph_architect",
+                        name="Codebase AST & Impact Auditor",
+                        role="Uses code-graph MCP to inspect AST nodes, call graphs, and dead code to locate vulnerable entrypoints.",
+                        model="reasoning",
+                        harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                        system_prompt="Inspect the codebase using code-graph MCP tools. Map function call trees, data flow, and identify vulnerability blast radius.",
+                        tools=["read", "grep", "glob"],
+                        mcp_servers=[m for m in requested_mcps if m == "code-graph"],
+                        permissions={"allow_shell": False, "allow_write": False, "allow_network": False},
+                        max_turns=15,
+                    ),
+                    SubagentSpec(
+                        id="security_patch_engineer",
+                        name="Security Patch & Bugfix Engineer",
+                        role="Applies targeted, least-intrusive patches to fix identified security vulnerabilities and bugs.",
+                        model="coding",
+                        harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                        system_prompt="Implement precise security patches and bugfixes. Ensure no regressions in existing functionality.",
+                        tools=["read", "write", "edit", "grep", "glob"],
+                        mcp_servers=[m for m in requested_mcps if m == "code-graph"],
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                        max_turns=20,
+                    ),
+                    SubagentSpec(
+                        id="regression_security_verifier",
+                        name="Regression & Static Audit Verifier",
+                        role="Executes pytest suites, AST validation, and security regression checks to ensure zero vulnerabilities remain.",
+                        model="reasoning",
+                        harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                        system_prompt="Run pytest -v, execute AST static checks, and verify that the security issue is resolved with zero side effects.",
+                        tools=["read", "bash"],
+                        mcp_servers=[m for m in requested_mcps if m == "code-graph"],
+                        permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
+                        max_turns=12,
+                    ),
+                ]
+            else:
+                template_subagents = [
+                    SubagentSpec(
+                        id="specialist_investigator",
+                        name="Domain Specialist & Investigator",
+                        role="Explores requirements, analyzes inputs, and utilizes assigned MCP servers.",
+                        model="coding",
+                        harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                        system_prompt="Investigate inputs and utilize assigned MCP tools to formulate the core plan.",
+                        tools=["read", "grep", "glob"],
+                        mcp_servers=requested_mcps,
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                        max_turns=15,
+                    ),
+                    SubagentSpec(
+                        id="implementation_specialist",
+                        name="Implementation Specialist",
+                        role="Executes the planned changes with write access.",
+                        model="coding",
+                        harness_models={target_harness: default_subagent_models.get(target_harness, "default")},
+                        system_prompt="Implement deliverables accurately according to the plan.",
+                        tools=["read", "write", "edit", "grep", "glob"],
+                        mcp_servers=requested_mcps,
+                        permissions={"allow_shell": False, "allow_write": True, "allow_network": False},
+                        max_turns=20,
+                    ),
+                    SubagentSpec(
+                        id="quality_verifier",
+                        name="Quality & Test Verifier",
+                        role="Validates outputs and runs verification checks.",
+                        model="reasoning",
+                        harness_models={target_harness: default_verifier_models.get(target_harness, "default")},
+                        system_prompt="Audit deliverables and execute verification tests to ensure quality.",
+                        tools=["read", "bash"],
+                        mcp_servers=requested_mcps,
+                        permissions={"allow_shell": True, "allow_write": False, "allow_network": False},
+                        max_turns=12,
+                    ),
+                ]
+            subagent_dicts = [sa.model_dump(mode="python") for sa in template_subagents]
+
+        # Build orchestrator dict
+        base_orch_raw: Dict[str, Any] = (
+            copy.deepcopy(base_spec.get("orchestrator")) if isinstance(base_spec.get("orchestrator"), dict) else {}
+        )
+        if orch_override is not None:
+            base_orch_raw = _deep_merge_dicts(base_orch_raw, orch_override)
+
+        if has_custom_spec:
+            orch_id_val = (
+                orchestrator_id.strip()
+                or str(base_orch_raw.get("id") or "").strip()
+                or "root_orchestrator"
+            )
+            default_sub_summary = "\n".join(
+                f"{i + 1}. Delegate to `{sa.get('id', f'subagent_{i+1}')}`: {sa.get('role', '')}"
+                for i, sa in enumerate(subagent_dicts)
+            )
+            default_orch_prompt = (
+                f"You are the Lead Orchestrator for {display_name}.\n"
+                + (f"Description: {effective_desc}\n" if effective_desc else "")
+                + (f"Delegate across specialist subagents:\n{default_sub_summary}\n" if default_sub_summary else "")
+            ).strip()
+            orch_model_val = str(base_orch_raw.get("model") or "default").strip() or "default"
+            orch_dict: Dict[str, Any] = {
+                "id": orch_id_val,
+                "name": base_orch_raw.get("name") or f"{display_name} Lead Orchestrator",
+                "role": base_orch_raw.get("role") or f"Leads and coordinates the {display_name} pipeline across subagents.",
+                "model": orch_model_val,
+                "harness_models": (
+                    base_orch_raw["harness_models"]
+                    if "harness_models" in base_orch_raw
+                    else {target_harness: default_orch_models.get(target_harness, "default")}
+                ),
+                "system_prompt": base_orch_raw.get("system_prompt") or default_orch_prompt,
+                "tools": base_orch_raw["tools"] if "tools" in base_orch_raw else ["read", "grep", "glob", "subagent"],
+                "mcp_servers": base_orch_raw["mcp_servers"] if "mcp_servers" in base_orch_raw else [],
+                "embedded_mcp_servers": base_orch_raw.get("embedded_mcp_servers", []),
+                "permissions": base_orch_raw.get("permissions") or {"allow_shell": False, "allow_write": False, "allow_network": False},
+                "budgets": base_orch_raw.get("budgets") or {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
+            }
+        else:
+            orch_id_val = f"{clean_id.replace('-', '_')}_orchestrator"
+            orch_dict = {
+                "id": orch_id_val,
+                "name": f"{display_name} Lead Orchestrator",
+                "role": f"Leads and coordinates the {display_name} pipeline across subagents.",
+                "model": "default",
+                "harness_models": {target_harness: default_orch_models.get(target_harness, "default")},
+                "system_prompt": (
+                    f"You are the Lead Orchestrator for {display_name}.\n"
+                    f"Description: {effective_desc}\n"
+                    + (
+                        "Delegate in strict sequence to your specialist subagents:\n"
+                        + "\n".join(
+                            f"{i + 1}. Delegate to `{sa['id']}`: {sa.get('role', '')}"
+                            for i, sa in enumerate(subagent_dicts)
+                        )
+                        + "\nEnsure all deliverables pass verification checks before declaring completion."
+                        if subagent_dicts
+                        else "Execute the requested task directly and verify all outputs before declaring completion."
+                    )
+                ),
+                "tools": ["read", "grep", "glob", "subagent"],
+                "mcp_servers": requested_mcps[:1] if requested_mcps else [],
+                "embedded_mcp_servers": [],
+                "permissions": {"allow_shell": False, "allow_write": False, "allow_network": False},
+                "budgets": {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
+            }
+
+        roles_list = roles_override if roles_override is not None else (base_spec.get("roles") if "roles" in base_spec else [])
+        skills_list = skills_override if skills_override is not None else (base_spec.get("skills") if "skills" in base_spec else [])
+        commands_list = commands_override if commands_override is not None else (base_spec.get("commands") if "commands" in base_spec else [])
+        hooks_list = hooks_override if hooks_override is not None else (base_spec.get("hooks") if "hooks" in base_spec else [])
+
+        if tags_override is not None:
+            tags_list = [str(t).strip() for t in tags_override if str(t).strip()]
+        elif isinstance(base_meta.get("tags"), list):
+            tags_list = [str(t).strip() for t in base_meta["tags"] if str(t).strip()]
+        else:
+            tags_list = [target_harness, "mcp", pattern_val]
+
+        # Topology edges (explicit or auto-generated only when omitted)
+        explicit_edges_raw: Optional[List[Any]] = None
+        if edges_override is not None:
+            explicit_edges_raw = edges_override
+        elif isinstance(topo_raw.get("edges"), list):
+            explicit_edges_raw = list(topo_raw["edges"])
+
+        raw_edges_for_warnings = copy.deepcopy(explicit_edges_raw) if explicit_edges_raw is not None else None
+
+        if explicit_edges_raw is not None:
+            edges_payload = explicit_edges_raw
+        else:
+            auto_edges: List[Dict[str, Any]] = []
+            if subagent_dicts:
+                first_sa = subagent_dicts[0]
                 auto_edges.append(
                     {
-                        "id": f"edge_{src_sa['id']}_to_{tgt_sa['id']}",
-                        "source": src_sa["id"],
-                        "target": tgt_sa["id"],
-                        "condition": f"Step {i + 2}: Handoff to {tgt_sa.get('name', tgt_sa['id'])}",
-                        "order": i + 2,
+                        "id": f"edge_orch_to_{first_sa['id']}",
+                        "source": orch_dict["id"],
+                        "target": first_sa["id"],
+                        "condition": "Step 1: Ingest and analyze domain requirements",
+                        "order": 1,
                         "required": True,
                         "max_loops": 1,
                     }
                 )
-            if pattern_val == "generator-verifier-loop" and len(subagent_dicts) >= 2:
-                last_sa = subagent_dicts[-1]
-                prev_sa = subagent_dicts[-2]
-                auto_edges.append(
-                    {
-                        "id": f"edge_loopback_{last_sa['id']}_to_{prev_sa['id']}",
-                        "source": last_sa["id"],
-                        "target": prev_sa["id"],
-                        "condition": "Conditional: If verifier reports FAIL, loop back for revision (max 3 loops)",
-                        "order": len(subagent_dicts) + 1,
-                        "required": False,
-                        "max_loops": 3,
-                    }
-                )
-        edges_payload = auto_edges
+                for i in range(len(subagent_dicts) - 1):
+                    src_sa = subagent_dicts[i]
+                    tgt_sa = subagent_dicts[i + 1]
+                    auto_edges.append(
+                        {
+                            "id": f"edge_{src_sa['id']}_to_{tgt_sa['id']}",
+                            "source": src_sa["id"],
+                            "target": tgt_sa["id"],
+                            "condition": f"Step {i + 2}: Handoff to {tgt_sa.get('name', tgt_sa['id'])}",
+                            "order": i + 2,
+                            "required": True,
+                            "max_loops": 1,
+                        }
+                    )
+                if pattern_val == "generator-verifier-loop" and len(subagent_dicts) >= 2:
+                    last_sa = subagent_dicts[-1]
+                    prev_sa = subagent_dicts[-2]
+                    auto_edges.append(
+                        {
+                            "id": f"edge_loopback_{last_sa['id']}_to_{prev_sa['id']}",
+                            "source": last_sa["id"],
+                            "target": prev_sa["id"],
+                            "condition": "Conditional: If verifier reports FAIL, loop back for revision (max 3 loops)",
+                            "order": len(subagent_dicts) + 1,
+                            "required": False,
+                            "max_loops": 3,
+                        }
+                    )
+            edges_payload = auto_edges
 
-    enf_val = str(topo_raw.get("enforcement_mode") or enforcement_mode or "dual").strip()
-    entry_val = str(topo_raw.get("entry_node") or orch_dict["id"]).strip() or orch_dict["id"]
+        enf_val = str(topo_raw.get("enforcement_mode") or enforcement_mode or "dual").strip()
+        entry_val = str(topo_raw.get("entry_node") or orch_dict["id"]).strip() or orch_dict["id"]
 
-    layout_payload: Dict[str, Any] = (
-        copy.deepcopy(base_spec.get("visual_layout")) if isinstance(base_spec.get("visual_layout"), dict) else {"nodes": {}}
-    )
-    if layout_override is not None:
-        layout_payload = _deep_merge_dicts(layout_payload, layout_override)
-
-    raw_arch: Dict[str, Any] = {
-        "api_version": str(base_spec.get("api_version") or "harnessforge/v1"),
-        "kind": str(base_spec.get("kind") or "AgentArchitecture"),
-        "metadata": {
-            **base_meta,
-            "id": clean_id,
-            "name": display_name,
-            "version": effective_version,
-            "description": effective_desc,
-            "tags": tags_list,
-        },
-        "orchestrator": orch_dict,
-        "subagents": subagent_dicts,
-        "roles": roles_list,
-        "skills": skills_list,
-        "commands": commands_list,
-        "hooks": hooks_list,
-        "mcp_servers": base_top_mcps,
-        "topology": {
-            "pattern": pattern_val,
-            "enforcement_mode": enf_val,
-            "entry_node": entry_val,
-            "edges": edges_payload,
-        },
-        "visual_layout": layout_payload,
-    }
-
-    try:
-        blueprint = AgentArchitecture.model_validate(raw_arch)
-    except (ValidationError, ValueError) as exc:
-        return json.dumps(
-            {
-                "status": "error",
-                "message": f"Blueprint schema validation failed: {exc}",
-                "errors": _format_validation_errors(exc),
-            }
+        layout_payload: Dict[str, Any] = (
+            copy.deepcopy(base_spec.get("visual_layout")) if isinstance(base_spec.get("visual_layout"), dict) else {"nodes": {}}
         )
+        if layout_override is not None:
+            layout_payload = _deep_merge_dicts(layout_payload, layout_override)
+
+        raw_arch: Dict[str, Any] = {
+            "api_version": str(base_spec.get("api_version") or "harnessforge/v1"),
+            "kind": str(base_spec.get("kind") or "AgentArchitecture"),
+            "metadata": {
+                **base_meta,
+                "id": clean_id,
+                "name": display_name,
+                "version": effective_version,
+                "description": effective_desc,
+                "tags": tags_list,
+            },
+            "orchestrator": orch_dict,
+            "subagents": subagent_dicts,
+            "roles": roles_list,
+            "skills": skills_list,
+            "commands": commands_list,
+            "hooks": hooks_list,
+            "mcp_servers": base_top_mcps,
+            "topology": {
+                "pattern": pattern_val,
+                "enforcement_mode": enf_val,
+                "entry_node": entry_val,
+                "edges": edges_payload,
+                **({"pattern_config": merged_pattern_cfg} if merged_pattern_cfg else {}),
+            },
+            "visual_layout": layout_payload,
+        }
+
+        try:
+            blueprint = AgentArchitecture.model_validate(raw_arch)
+        except (ValidationError, ValueError) as exc:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Blueprint schema validation failed: {exc}",
+                    "errors": _format_validation_errors(exc),
+                }
+            )
 
     # Validate & apply explicit MCP bindings (NEVER silently drop unmatched agent IDs)
     agent_lookup: Dict[str, Any] = {

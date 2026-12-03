@@ -69,12 +69,28 @@ class AntigravityAdapter(HarnessAdapter):
         )
 
         # Build explicit Antigravity Subagent Registration & Invocation Contract
+        if blueprint.topology.pattern == "swarm-p2p":
+            delegation_step = (
+                "2. Coordinate dynamically across decentralized peers (and update the shared blackboard) using "
+                "`invoke_subagent(TypeName=<Subagent ID>, Role=<Role>, Prompt=<Task>, Model=<Model Enum>)`."
+            )
+        elif blueprint.topology.pattern in ("orchestrator-workers", "planner-worker", "parallel-swarm"):
+            delegation_step = (
+                "2. Dispatch parallelizable worker stages concurrently (respecting upstream tree dependencies) using "
+                "`invoke_subagent(TypeName=<Subagent ID>, Role=<Role>, Prompt=<Task>, Model=<Model Enum>)`."
+            )
+        else:
+            delegation_step = (
+                "2. Delegate each stage in strict topology order using "
+                "`invoke_subagent(TypeName=<Subagent ID>, Role=<Role>, Prompt=<Task>, Model=<Model Enum>)`."
+            )
+
         subagent_specs_lines: List[str] = [
             "",
             "## Antigravity Subagent Registration & Invocation Contract",
             "When executing this architecture in Antigravity (`agy` CLI or Antigravity IDE):",
             "1. Register any custom subagent below at the start of the task using `define_subagent` (if not already registered in this conversation).",
-            "2. Delegate each stage in strict topology order using `invoke_subagent(TypeName=<Subagent ID>, Role=<Role>, Prompt=<Task>, Model=<Model Enum>)`.",
+            delegation_step,
             shell_guidance,
             "",
         ]
@@ -354,17 +370,24 @@ class AntigravityAdapter(HarnessAdapter):
             )
 
         # 8. Runtime topology state machine & telemetry emitter -> `.harness-eval/*` (workspace root)
-        # AND `{plugin_prefix}/.harness-eval/*` so hook commands resolve regardless of CWD
+        # AND `{plugin_prefix}/.harness-eval/*` for runtime hook files so hook commands resolve regardless of CWD
+        # (keeping `.harness-eval/blackboard.md` in a single canonical workspace location)
         eval_files = generate_harness_eval_files(blueprint, "antigravity", run_id, server_url)
         files.extend(eval_files)
+        runtime_hook_paths = {
+            ".harness-eval/hook_runner.py",
+            ".harness-eval/topology_config.json",
+            ".harness-eval/state.json",
+        }
         for ef in eval_files:
-            files.append(
-                CompiledFile(
-                    relative_path=f"{plugin_prefix}/{ef.relative_path}",
-                    content=ef.content,
-                    description=f"Plugin-local copy of {ef.relative_path}",
+            if ef.relative_path in runtime_hook_paths:
+                files.append(
+                    CompiledFile(
+                        relative_path=f"{plugin_prefix}/{ef.relative_path}",
+                        content=ef.content,
+                        description=f"Plugin-local copy of {ef.relative_path}",
+                    )
                 )
-            )
 
         orch_model = self.resolve_agent_model(blueprint.orchestrator)
         model_flag = f"--model {orch_model} " if orch_model not in ("inherit", "default", "pro", "flash") else ""

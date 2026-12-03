@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 import httpx
 
 from app.config import settings
-from app.schemas.blueprint import AgentArchitecture
+from app.schemas.blueprint import AgentArchitecture, compact_pattern_config_dict
 from app.schemas.evaluation import (
     JudgeDimensionScore,
     JudgeEvaluation,
@@ -33,10 +33,15 @@ def _build_judge_prompt(
         for v in verifiers
     )
     rubric_json = json_dumps_sanitized([r.model_dump() for r in task.rubric], indent=2)
+    pattern_cfg = compact_pattern_config_dict(blueprint.topology.pattern, blueprint.topology.pattern_config)
+    pattern_cfg_line = (
+        f"Pattern Config: {json_dumps_sanitized(pattern_cfg)}\n" if pattern_cfg else ""
+    )
     return (
         "You are an expert Agentic Architecture Judge evaluating a coding harness execution.\n\n"
         f"## Architecture: {blueprint.metadata.name} ({blueprint.metadata.id})\n"
-        f"Topology Pattern: {blueprint.topology.pattern} ({len(blueprint.subagents)} subagents)\n\n"
+        f"Topology Pattern: {blueprint.topology.pattern} ({len(blueprint.subagents)} subagents)\n"
+        f"{pattern_cfg_line}\n"
         f"## Task: {task.name}\n{task.prompt}\n\n"
         f"## Deterministic Verifier Results:\n{verifier_summary}\n\n"
         f"## Trajectory Metrics:\n"
@@ -175,7 +180,10 @@ def evaluate_with_judge(
     # Analytic Rubric Judge (deterministic, zero-latency fallback when offline or no external CLI/key)
     all_passed = all(v.passed for v in verifiers) if verifiers else True
     has_subagents = len(blueprint.subagents) > 0
-    has_verifier_node = any("verif" in sa.id.lower() or "test" in sa.id.lower() for sa in blueprint.subagents)
+    has_verifier_node = any(
+        any(kw in sa.id.lower() for kw in ("verif", "test", "gate", "judge", "critic", "review", "audit", "harness", "peer_3"))
+        for sa in blueprint.subagents
+    )
 
     correctness_score = round(1.0 + 4.0 * (deterministic_score / 100.0), 2)
     diff_lines = len([ln for ln in git_diff.splitlines() if ln.startswith("+") or ln.startswith("-")])

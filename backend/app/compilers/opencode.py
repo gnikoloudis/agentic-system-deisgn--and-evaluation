@@ -426,7 +426,15 @@ async function emitTelemetry(eventType: string, toolName: string, toolInput: Rec
     active_agent: orchId,
     visited_nodes: [orchId],
     tool_calls_count: 0,
+    iterations: 0,
+    repair_cycles: 0,
+    peer_handoffs: 0,
+    debate_rounds: 0,
   });
+  state.iterations = state.iterations || 0;
+  state.repair_cycles = state.repair_cycles || 0;
+  state.peer_handoffs = state.peer_handoffs || 0;
+  state.debate_rounds = state.debate_rounds || 0;
 
   const subagents = cfg.subagents || {};
   let activeAgent = state.active_agent || orchId;
@@ -437,10 +445,17 @@ async function emitTelemetry(eventType: string, toolName: string, toolInput: Rec
     const rawArgs = JSON.stringify(toolInput || {}).toLowerCase();
     for (const saId of Object.keys(subagents)) {
       if (rawArgs.includes(saId.toLowerCase())) {
+        const alreadyVisited = Array.isArray(state.visited_nodes) && state.visited_nodes.includes(saId);
         activeAgent = saId;
         state.active_agent = saId;
         if (!Array.isArray(state.visited_nodes)) state.visited_nodes = [orchId];
         if (!state.visited_nodes.includes(saId)) state.visited_nodes.push(saId);
+        if (eventType === "PreToolUse") {
+          if (cfg.pattern === "swarm-p2p") state.peer_handoffs += 1;
+          if (cfg.pattern === "gated-verification" && alreadyVisited) state.iterations += 1;
+          if (cfg.pattern === "neuro-symbolic" && alreadyVisited) state.repair_cycles += 1;
+          if (cfg.pattern === "debate-consensus" && alreadyVisited) state.debate_rounds += 1;
+        }
         resolvedEventType = eventType === "PreToolUse" ? "SubagentStart" : "SubagentStop";
         message = `${resolvedEventType}: @${saId}`;
         break;

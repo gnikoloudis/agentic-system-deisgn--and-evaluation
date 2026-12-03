@@ -61,7 +61,11 @@ flowchart LR
 ### Top Navigation Bar
 Across the top of the screen you will always see:
 - **6 Workflow Tabs** (`1. Architecture Studio` through `6. AI Advisor (v2 Diff)`).
-- **Target Harness Selector** (`Claude Code`, `Antigravity (AGY)`, or `OpenCode`) — chooses which AI platform you are previewing or testing against.
+- **Target Harness Selector** (`Claude Code`, `Antigravity (AGY)`, or `OpenCode`) — chooses which AI platform you are previewing or testing against (with a padlock button to lock your choice).
+- **`? Guide` Button (or press `?` anytime)** — opens the **Interactive In-App User Guide** right inside the Studio (`Esc` closes). Inside the guide you can:
+  - Switch between **Practical** (plain English) and **Technical** (YAML / CLI / internals) modes.
+  - Search across all 8 chapters and the A–Z glossary.
+  - Click the subtle **`?`** icon in any tab header to jump directly to help for that exact screen.
 - **`Deploy & Evaluate` Button** — a quick shortcut to run your currently selected team on your currently selected Benchmark Task.
 
 ---
@@ -70,9 +74,10 @@ Across the top of the screen you will always see:
 
 This is your visual whiteboard. Everything you change on the canvas **auto-saves automatically** (look for the green **`Saved`** badge in the top toolbar — you never need to edit raw YAML!).
 
-### 3.1 Pick a Blueprint or Create Your Own
+### 3.1 Pick a Blueprint or Create Your Own (7 Canonical Patterns)
 - In the **left sidebar**, click any starter blueprint — for example, **Technical Business Analyst** (`technical-business-analyst`).
-- Want to experiment safely without changing the original? Click **`Clone`** (or **`+ New`**) to create your own editable copy.
+- Click **`+ New Architecture`** to open the **Pattern Gallery** and scaffold a new team from any of the **7 Canonical Architecture Patterns** (*Orchestrator–Workers*, *Gated Verification*, *Planner–Worker*, *Artifact-Only Pipeline*, *Swarm P2P*, *Debate Consensus*, or *Neuro-Symbolic Loop*), or use the **"Which Architecture Should I Pick?"** helper inside **`? Guide`** to pick the best pattern for your goal and launch it directly.
+- Want to experiment safely without changing the original? Click **`Clone`** inside the Pattern Gallery (or **`Save As`**) to create your own editable copy.
 - You can rename a blueprint anytime using the pencil icon, or remove an unused custom blueprint with the trash icon.
 
 ### 3.2 Understanding the 5 Card Colors on the Canvas
@@ -101,6 +106,12 @@ Click any card on the canvas to open its settings in the right-hand **Inspector*
   - **Write: ON / Read-Only** — Decide whether this specialist is allowed to create/edit files or only read and review.
   - **Shell: ON / No Shell** — Decide whether this specialist can run terminal commands (for pure document/BA teams, you can leave Shell **OFF**).
 - **Assigned MCP Servers**: Check the boxes for any external tools this specialist is allowed to use (least-privilege access).
+
+### 3.3a Reusable Roles (`Roles` Panel) & Private vs. Shared MCP Servers
+- **Roles Manager (`Roles` Sub-Tab)**: Instead of repeating the same job expectations on three different agents, define a reusable **Role** once (for example, *QA Gatekeeper* or *Requirements Analyst*) with standard instructions and recommended model/tool defaults, then link any specialist to it. If a specialist ever points to a missing role ID, an amber quick-fix banner lets you click **`Create Role`** or **`Unlink`** immediately.
+- **Private Embedded vs. Shared Independent MCP Servers**:
+  - **Independent MCP (Purple Canvas Card)**: Best when multiple specialists share the same integration (like GitHub or a codebase index). Connect it with purple lines or checkboxes.
+  - **Embedded MCP (Private to One Agent)**: Lives directly inside a single specialist's Inspector settings so your diagram stays clutter-free when only that specialist needs a private connector. You can promote a private MCP to a shared canvas card (or move/clone a shared one onto an agent) anytime.
 
 ### 3.4 Connecting Workflow Steps & Skills on the Canvas
 To connect two cards, **drag from the small dot at the bottom of one card to the dot at the top of another card**:
@@ -433,7 +444,7 @@ Open a terminal inside your deployed project folder and launch `opencode`. Press
 
 ## 11. Working with IT (Optional Enterprise Setup)
 
-You can design, simulate, and grade architectures completely on your own. When you are ready to connect HarnessForge to company infrastructure or run on a live project folder, share these 3 touchpoints with your IT or Engineering partner:
+You can design, simulate, and grade architectures completely on your own. When you are ready to connect HarnessForge to company infrastructure or run on a live project folder, share these 4 touchpoints with your IT or Engineering partner:
 
 > **Box for IT / Engineering Support**
 > 1. **Enterprise LLM Gateway (Company AI Models)**: In **Tab 1 → Right Panel → `Models`** (with **OpenCode** selected), IT can register an internal OpenAI-compatible gateway URL, API key environment variable name, custom headers, and approved model IDs. Once saved, those models appear in every specialist's Model dropdown.
@@ -445,6 +456,7 @@ You can design, simulate, and grade architectures completely on your own. When y
 >    - **External Documentation Folder** (where your stakeholder workshops and requirements live),
 >    - **Evaluation Benchmark Task**,
 >    then click **`1. Deploy & Link Docs`**. After running your AI harness on that folder, return to HarnessForge and click **`2. Evaluate Project`** to score the real deliverables.
+> 4. **Optional — Driving HarnessForge Directly from Chat (17 Built-In MCP Tools)**: IT can also connect HarnessForge itself as an MCP server (`mcp.json` pointing to `app.mcp.server`). That gives your AI assistant **17 plain-English tools** to browse the MCP catalog & 7 patterns (`list_mcp_catalog`, `list_architecture_patterns`, `list_blueprints_and_tasks`, `inspect_blueprint`), build or update blueprints (`describe_and_build_system`, `save_blueprint`, `update_blueprint`, `delete_blueprint`, `validate_and_save_blueprint`), manage private/shared MCP wiring (`upsert_blueprint_mcp_server`, `convert_blueprint_mcp_scope`, `remove_blueprint_mcp_server`), deploy (`compile_and_deploy_system`), create/run benchmarks (`create_benchmark_task`, `run_benchmark_task`), score folders (`evaluate_workspace_deliverables`), and fetch v2 coaching (`get_advisor_recommendations`). See [Part 9 of the Technical User Guide](USER_GUIDE.md#part-9-model-context-protocol-mcp-server--all-17-exposed-tools) for the copy-paste config.
 
 ---
 

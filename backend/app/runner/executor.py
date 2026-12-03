@@ -1051,7 +1051,28 @@ async def _run_architecture_simulation(
     else:
         # Multi-Agent Topology Execution following designed edges
         applied_patch = False
+        pattern = blueprint.topology.pattern
+        pattern_cfg = blueprint.topology.pattern_config
+        if pattern == "swarm-p2p" and pattern_cfg.blackboard_enabled:
+            bb_rel = (pattern_cfg.blackboard_path or ".harness-eval/blackboard.md").strip().removeprefix("./").lstrip("/") or ".harness-eval/blackboard.md"
+            bb_path = sandbox_dir / bb_rel
+            bb_path.parent.mkdir(parents=True, exist_ok=True)
+            existing_bb = bb_path.read_text(encoding="utf-8", errors="replace") if bb_path.exists() else "# Swarm Shared Blackboard\n"
+            bb_path.write_text(
+                existing_bb.rstrip()
+                + f"\n\n## Simulated Run `{run_id}`\n- Entry peer `{blueprint.orchestrator.id}` started task `{task.id}`.\n",
+                encoding="utf-8",
+            )
+
+        challenge_round_executed = False
         for edge in sorted_edges:
+            if not edge.required:
+                if edge.edge_type in ("loopback", "gate_escalate", "tool_signal", "return"):
+                    continue
+                if pattern == "debate-consensus" and edge.edge_type == "peer" and not challenge_round_executed:
+                    challenge_round_executed = True
+                elif edge.max_loops > 1:
+                    continue
             target_id = edge.target
             if target_id not in subagents_by_id:
                 continue

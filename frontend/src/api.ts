@@ -10,11 +10,14 @@ import type {
   HarnessModelsConfig,
   HarnessType,
   MCPCatalogResponse,
+  PatternConfig,
+  PatternsCatalogResponse,
   PreflightCheckResponse,
   RunMode,
   RunRecord,
   TaskSpec,
   TelemetryEvent,
+  TopologyPattern,
 } from "./types";
 
 const API_BASE = "/api";
@@ -44,6 +47,26 @@ export const api = {
     }),
 
   listBlueprints: () => request<AgentArchitecture[]>("/blueprints"),
+  listPatterns: (includeLegacy = false) =>
+    request<PatternsCatalogResponse>(`/blueprints/patterns?include_legacy=${includeLegacy}`),
+  createBlueprintFromPattern: (payload: {
+    pattern_id: TopologyPattern;
+    id?: string;
+    name?: string;
+    description?: string;
+    target_harness?: HarnessType;
+    pattern_config?: Partial<PatternConfig>;
+    save?: boolean;
+    existing_blueprint?: AgentArchitecture;
+    apply_mode?: "config_only" | "rewire_topology" | "full_scaffold";
+  }) =>
+    request<{ blueprint: AgentArchitecture; raw_yaml: string; file_path: string }>(
+      "/blueprints/from-pattern",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
   getMcpCatalog: (workspaceDir?: string) =>
     request<MCPCatalogResponse>(
       workspaceDir

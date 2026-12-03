@@ -173,6 +173,15 @@ class ClaudeCodeAdapter(HarnessAdapter):
             for default_cmd in ("pytest", "python", "git status", "git diff"):
                 _add_unique(allow_rules, f"Bash({default_cmd}*)")
 
+        if (
+            blueprint.topology.pattern in ("gated-verification", "neuro-symbolic")
+            and blueprint.topology.pattern_config.run_deterministic_gate
+        ):
+            for v_cmd in blueprint.topology.pattern_config.verification_commands:
+                tokens = (v_cmd or "").strip().split()
+                if tokens:
+                    _add_unique(allow_rules, f"Bash({tokens[0]}*)")
+
         for srv in registry.all_compiled_specs:
             _add_unique(allow_rules, f"mcp__{srv.id}__*")
 

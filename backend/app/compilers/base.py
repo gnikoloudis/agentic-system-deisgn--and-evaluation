@@ -15,6 +15,7 @@ from pydantic import Field
 from app.config import DATA_DIR, ROOT_DIR, ensure_directories, settings
 from app.schemas.blueprint import (
     AgentArchitecture,
+    CANONICAL_TOPOLOGY_PATTERNS,
     CompilationResult,
     CompiledFile,
     HarnessType,
@@ -754,6 +755,125 @@ def render_agent_runtime_constraints_markdown(
     return "\n".join(lines) + "\n"
 
 
+def render_pattern_protocol_markdown(bp: AgentArchitecture) -> str:
+    """Render pattern-specific execution protocol & capabilities block for the 7 canonical patterns."""
+    pattern = bp.topology.pattern
+    cfg = bp.topology.pattern_config
+    if pattern not in CANONICAL_TOPOLOGY_PATTERNS:
+        return ""
+
+    lines: List[str] = ["", "### Pattern Execution Protocol & Capabilities"]
+    if pattern == "orchestrator-workers":
+        lines.extend(
+            [
+                f"- **Control Topology**: Centralised Top-Down (`parallel_dispatch={cfg.parallel_dispatch}`)",
+                f"- **Aggregation Strategy**: `{cfg.aggregation_strategy}` via return channel `{cfg.return_channel}`",
+                "- **Protocol**: Dispatch independent sub-tasks in parallel across workers, collect structured results in the task ledger, and synthesize the final output.",
+            ]
+        )
+    elif pattern == "gated-verification":
+        checks = ", ".join(f"`{c}`" for c in cfg.deterministic_checks) if cfg.deterministic_checks else "None"
+        cmds = ", ".join(f"`{c}`" for c in cfg.verification_commands) if cfg.verification_commands else "None"
+        lines.extend(
+            [
+                f"- **Control Topology**: Conditional Validation Loop (`score_threshold={cfg.score_threshold:.2f}`, `max_iterations={cfg.max_iterations}`)",
+                f"- **Escalation Target**: `{cfg.escalation_target}` | **Deterministic Gate**: `{cfg.run_deterministic_gate}`",
+                f"- **Checks**: {checks} | **Verification Commands**: {cmds}",
+                "- **Protocol**: Evaluate generated drafts at the decision gate; remediate on failure while iterations remain below cap, otherwise escalate.",
+            ]
+        )
+    elif pattern == "planner-worker":
+        node_types = ", ".join(f"`{t}`" for t in cfg.tree_node_types) if cfg.tree_node_types else "`AND`, `OR`, `LEAF`"
+        lines.extend(
+            [
+                f"- **Control Topology**: Two-phase Context-Bounded Decomposition (`context_bounded_trees={cfg.context_bounded_trees}`)",
+                f"- **Tree Node Types**: {node_types} | **Max Tree Depth**: `{cfg.max_tree_depth}` | **Isolated Worker Context**: `{cfg.isolated_worker_context}`",
+                "- **Protocol**: Partition root objectives across isolated workers so each expands a bounded subtree before final tree synthesis.",
+            ]
+        )
+    elif pattern == "artifact-only-pipeline":
+        lines.extend(
+            [
+                f"- **Control Topology**: Role-Specialized Staged Sequential (`strict_schema_handoff={cfg.strict_schema_handoff}`, `no_shared_history={cfg.no_shared_history}`)",
+                "- **Protocol**: Pass ONLY compact schema-conforming stage outputs forward; do not propagate shared conversational history across stages.",
+            ]
+        )
+        if cfg.artifact_schemas:
+            schema_summary = "; ".join(f"`{stage}` -> `{schema}`" for stage, schema in cfg.artifact_schemas.items())
+            lines.append(f"- **Stage Artifact Schemas**: {schema_summary}")
+    elif pattern == "swarm-p2p":
+        lines.extend(
+            [
+                f"- **Control Topology**: Decentralized Peer-to-Peer (`decentralized_entry={cfg.decentralized_entry}`)",
+                f"- **Shared Blackboard**: `blackboard_enabled={cfg.blackboard_enabled}` (`{cfg.blackboard_path}`)",
+                f"- **Deadlock Guard**: `deadlock_guard={cfg.deadlock_guard}` | **Max Peer Handoffs**: `{cfg.max_peer_handoffs}`",
+                "- **Protocol**: Collaborate dynamically via direct peer handoffs and pub/sub blackboard notes without exceeding the peer handoff cap.",
+            ]
+        )
+    elif pattern == "debate-consensus":
+        lines.extend(
+            [
+                f"- **Control Topology**: Multi-Turn Adversarial Deliberation (`max_debate_rounds={cfg.max_debate_rounds}`)",
+                f"- **Consensus Rule**: `{cfg.consensus_rule}` | **Require Adversarial Challenge**: `{cfg.require_adversarial_challenge}`",
+                "- **Protocol**: Proposer and Critic challenge assumptions across bounded rounds before submitting transcripts to the Consensus Judge for final verdict.",
+            ]
+        )
+    elif pattern == "neuro-symbolic":
+        signals = ", ".join(f"`{s}`" for s in cfg.signal_types) if cfg.signal_types else "`exit_code`, `stderr`"
+        cmds = ", ".join(f"`{c}`" for c in cfg.verification_commands) if cfg.verification_commands else "None"
+        lines.extend(
+            [
+                f"- **Control Topology**: Hybrid Neuro-Symbolic Tool-Execution Loop (`max_repair_cycles={cfg.max_repair_cycles}`)",
+                f"- **Execution Signals**: {signals} | **Deterministic Gate**: `{cfg.run_deterministic_gate}`",
+                f"- **Verification Commands**: {cmds}",
+                "- **Protocol**: Synthesize candidate artifacts, run deterministic compiler/test/SAST checks, and repair iteratively from exact tool signals until passing.",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _render_subagent_pattern_role_constraints(bp: AgentArchitecture, sa: SubagentSpec) -> str:
+    """Render concise pattern-specific role constraints for subagents in canonical architectures."""
+    pattern = bp.topology.pattern
+    if pattern not in CANONICAL_TOPOLOGY_PATTERNS:
+        return ""
+    cfg = bp.topology.pattern_config
+    lines: List[str] = ["## Pattern Role Constraints"]
+    if pattern == "orchestrator-workers":
+        lines.append(
+            f"- Report structured sub-task results back via `{cfg.return_channel}` for `{cfg.aggregation_strategy}` aggregation (`parallel_dispatch={cfg.parallel_dispatch}`)."
+        )
+    elif pattern == "gated-verification":
+        lines.append(
+            f"- Enforce objective gate threshold `score >= {cfg.score_threshold:.2f}` within at most `{cfg.max_iterations}` iterations; escalate to `{cfg.escalation_target}` if unresolved."
+        )
+    elif pattern == "planner-worker":
+        types_str = "/".join(cfg.tree_node_types) if cfg.tree_node_types else "AND/OR/LEAF"
+        lines.append(
+            f"- Execute within an isolated worker context (`isolated_worker_context={cfg.isolated_worker_context}`) using bounded `{types_str}` subtrees (max depth `{cfg.max_tree_depth}`)."
+        )
+    elif pattern == "artifact-only-pipeline":
+        schema_name = cfg.artifact_schemas.get(sa.id)
+        schema_part = f" conforming to `{schema_name}`" if schema_name else ""
+        lines.append(
+            f"- Emit ONLY a compact structured artifact{schema_part} (`strict_schema_handoff={cfg.strict_schema_handoff}`, `no_shared_history={cfg.no_shared_history}`)."
+        )
+    elif pattern == "swarm-p2p":
+        lines.append(
+            f"- Coordinate directly with peers and publish shared state to `{cfg.blackboard_path}` (`blackboard_enabled={cfg.blackboard_enabled}`, `max_peer_handoffs={cfg.max_peer_handoffs}`)."
+        )
+    elif pattern == "debate-consensus":
+        lines.append(
+            f"- Follow multi-turn deliberation (`require_adversarial_challenge={cfg.require_adversarial_challenge}`, `consensus_rule={cfg.consensus_rule}`, `max_debate_rounds={cfg.max_debate_rounds}`)."
+        )
+    elif pattern == "neuro-symbolic":
+        sigs = ", ".join(f"`{s}`" for s in cfg.signal_types) if cfg.signal_types else "`exit_code`, `stderr`"
+        lines.append(
+            f"- Ground all reasoning and repairs in deterministic harness signals ({sigs}) within `max_repair_cycles={cfg.max_repair_cycles}`."
+        )
+    return "\n".join(lines) + "\n"
+
+
 def render_subagent_system_prompt_body(
     blueprint: AgentArchitecture,
     sa: SubagentSpec,
@@ -773,6 +893,9 @@ def render_subagent_system_prompt_body(
     role_md = render_role_definition_markdown(linked_role).strip()
     if role_md:
         sections.append(role_md)
+    pattern_role_md = _render_subagent_pattern_role_constraints(blueprint, sa).strip()
+    if pattern_role_md:
+        sections.append(pattern_role_md)
     constraints_md = render_agent_runtime_constraints_markdown(
         sa,
         sa_skills,
@@ -875,11 +998,23 @@ class HarnessAdapter(ABC):
         )
         orch_perms = bp.orchestrator.permissions
 
+        is_swarm = bp.topology.pattern == "swarm-p2p"
+        sec1_heading = (
+            "## 1. Entry Peer Role & Decentralized Coordination"
+            if is_swarm
+            else "## 1. Root Orchestrator Role & System Instructions"
+        )
+        sec1_role_line = (
+            f"- **Entry Peer (Decentralized Coordinator)**: {bp.orchestrator.name} (`{bp.orchestrator.id}`) — {bp.orchestrator.role}"
+            if is_swarm
+            else f"- **Orchestrator**: {bp.orchestrator.name} (`{bp.orchestrator.id}`) — {bp.orchestrator.role}"
+        )
+
         lines: List[str] = [
             f"# Architecture Blueprint: {bp.metadata.name} (`{bp.metadata.id}` v{bp.metadata.version})",
             "",
-            "## 1. Root Orchestrator Role & System Instructions",
-            f"- **Orchestrator**: {bp.orchestrator.name} (`{bp.orchestrator.id}`) — {bp.orchestrator.role}",
+            sec1_heading,
+            sec1_role_line,
             f"- **Target Harness**: `{self.harness_type}` | **Orchestrator Model**: `{orch_resolved_model}` (Tier: `{bp.orchestrator.model}`)",
             f"- **Tools**: {orch_tools_str} | **Assigned Skills**: {orch_skills_str} | **MCP Servers**: {orch_mcp_str}",
             "",
@@ -932,19 +1067,25 @@ class HarnessAdapter(ABC):
         workflow_edges = bp.workflow_handoff_edges()
         skill_edges = bp.skill_binding_edges()
 
-        if workflow_edges:
+        if workflow_edges or bp.topology.pattern in CANONICAL_TOPOLOGY_PATTERNS:
             lines.append(
                 f"## 4. Mandatory Workflow Topology (`{bp.topology.pattern}` — Enforcement: `{bp.topology.enforcement_mode}`)"
             )
-            lines.append(
-                "You MUST adhere to the following directed agent-to-agent handoff sequence when delegating across subagents:"
-            )
-            for idx, edge in enumerate(workflow_edges, start=1):
-                req_badge = "REQUIRED" if edge.required else "CONDITIONAL"
+            if workflow_edges:
                 lines.append(
-                    f"{idx}. **`{edge.source}` -> `{edge.target}`** [{req_badge}] "
-                    f"— *Trigger*: {edge.condition} (Max loops: `{edge.max_loops}`)"
+                    "You MUST adhere to the following directed agent-to-agent handoff sequence when delegating across subagents:"
                 )
+                for idx, edge in enumerate(workflow_edges, start=1):
+                    req_badge = "REQUIRED" if edge.required else "CONDITIONAL"
+                    type_badge = f" [{edge.edge_type}]" if edge.edge_type != "handoff" else ""
+                    schema_badge = f" | Schema: `{edge.artifact_schema}`" if edge.artifact_schema else ""
+                    lines.append(
+                        f"{idx}. **`{edge.source}` -> `{edge.target}`** [{req_badge}]{type_badge} "
+                        f"— *Trigger*: {edge.condition} (Max loops: `{edge.max_loops}`){schema_badge}"
+                    )
+            protocol_md = render_pattern_protocol_markdown(bp).strip()
+            if protocol_md:
+                lines.append(protocol_md)
             lines.append("")
 
         if bp.skills:

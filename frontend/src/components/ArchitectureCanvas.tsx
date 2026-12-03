@@ -2,13 +2,18 @@ import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   ReactFlow,
   Background,
+  BaseEdge,
   Controls,
+  EdgeLabelRenderer,
   MiniMap,
+  Panel,
+  getBezierPath,
   useNodesState,
   useEdgesState,
   MarkerType,
   type Node,
   type Edge,
+  type EdgeProps,
   type Connection,
   Handle,
   Position,
@@ -18,6 +23,7 @@ import {
   Bot,
   Cpu,
   Globe,
+  Layers,
   ShieldAlert,
   Sparkles,
   UserCheck,
@@ -27,11 +33,18 @@ import {
 } from "lucide-react";
 import type {
   AgentArchitecture,
+  EdgeType,
   HarnessModelsConfig,
   HarnessType,
   MCPServerSpec,
 } from "../types";
 import { getAgentsConnectedToIndependentMcp } from "../utils/mcpScope";
+import {
+  PATTERN_META,
+  deriveNodePatternBadge,
+  formatPatternCapabilitySummary,
+  getEdgeVisualConfig,
+} from "../utils/patterns";
 import { getEffectiveRoleDescription, getRoleForSubagent } from "../utils/roles";
 
 const FIT_VIEW_OPTIONS = { padding: 0.22 } as const;
@@ -63,6 +76,8 @@ interface AgentMcpBindingItem {
 interface CustomNodeData extends Record<string, unknown> {
   label: string;
   nodeType: CanvasNodeKind;
+  nodeTypeLabelOverride?: string | null;
+  patternBadge?: string | null;
   subtitle: string;
   roleId?: string | null;
   roleName?: string | null;
@@ -79,6 +94,17 @@ interface CustomNodeData extends Record<string, unknown> {
   canvasKey?: string;
   isActive?: boolean;
   isSelected?: boolean;
+}
+
+interface PatternEdgeData extends Record<string, unknown> {
+  labelText: string;
+  edgeType: EdgeType;
+  artifactSchema?: string | null;
+  badgeText?: string;
+  labelColor?: string;
+  curveOffset: number;
+  stroke: string;
+  strokeDasharray?: string;
 }
 
 function areMcpBindingsEqual(
@@ -106,6 +132,8 @@ function areNodeDataEqual(a: CustomNodeData, b: CustomNodeData): boolean {
   return (
     a.label === b.label &&
     a.nodeType === b.nodeType &&
+    (a.nodeTypeLabelOverride || null) === (b.nodeTypeLabelOverride || null) &&
+    (a.patternBadge || null) === (b.patternBadge || null) &&
     a.subtitle === b.subtitle &&
     (a.roleId || null) === (b.roleId || null) &&
     (a.roleName || null) === (b.roleName || null) &&
@@ -179,11 +207,16 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
         position={Position.Top}
         className="!h-3 !w-3 !bg-indigo-400 !border-2 !border-slate-950"
       />
-      <div className="flex items-center justify-between gap-2 mb-1.5">
+      <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
         <span className="inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase px-2 py-0.5 rounded-full bg-slate-800/90 text-slate-200 border border-slate-700">
           <IconComponent className="w-3 h-3 text-indigo-400" />
-          {typeLabel[data.nodeType]}
+          {data.nodeTypeLabelOverride || typeLabel[data.nodeType]}
         </span>
+        {data.patternBadge && (
+          <span className="inline-flex items-center text-[9px] font-bold px-2 py-0.5 rounded-full bg-indigo-950/90 text-indigo-200 border border-indigo-500/60 shrink-0">
+            {data.patternBadge}
+          </span>
+        )}
         {hasMcps && (
           <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-950/90 text-purple-200 border border-purple-500/60 shrink-0">
             <Wrench className="w-2.5 h-2.5 text-purple-300" />
@@ -343,8 +376,97 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
   );
 }
 
+function ArchitectureFlowEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style,
+  markerStart,
+  markerEnd,
+  data,
+}: EdgeProps<Edge<PatternEdgeData>>) {
+  const curveOffset = data?.curveOffset ?? 0;
+  let edgePath = "";
+  let labelX = (sourceX + targetX) / 2;
+  let labelY = (sourceY + targetY) / 2;
+
+  if (Math.abs(curveOffset) > 0.5) {
+    const dx = targetX - sourceX;
+    const dy = targetY - sourceY;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const cx = labelX + nx * curveOffset;
+    const cy = labelY + ny * curveOffset;
+    edgePath = `M ${sourceX} ${sourceY} Q ${cx} ${cy} ${targetX} ${targetY}`;
+    labelX = 0.25 * sourceX + 0.5 * cx + 0.25 * targetX;
+    labelY = 0.25 * sourceY + 0.5 * cy + 0.25 * targetY;
+  } else {
+    const [bezierPath, bx, by] = getBezierPath({
+      sourceX,
+      sourceY,
+      sourcePosition,
+      targetX,
+      targetY,
+      targetPosition,
+    });
+    edgePath = bezierPath;
+    labelX = bx;
+    labelY = by;
+  }
+
+  return (
+    <>
+      <BaseEdge
+        id={id}
+        path={edgePath}
+        style={style}
+        markerStart={markerStart}
+        markerEnd={markerEnd}
+      />
+      {(data?.labelText || data?.artifactSchema) && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              position: "absolute",
+              transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
+              pointerEvents: "all",
+            }}
+            className="nodrag nopan flex flex-col items-center gap-0.5 max-w-[230px]"
+          >
+            {data?.artifactSchema && (
+              <span className="px-1.5 py-0.5 rounded bg-indigo-950/95 border border-indigo-500/70 text-[9px] font-mono font-semibold text-indigo-200 shadow-sm truncate max-w-full">
+                Schema: {data.artifactSchema}
+              </span>
+            )}
+            <div
+              style={{ color: data?.labelColor || "#e2e8f0" }}
+              className="px-2 py-0.5 rounded-md bg-slate-900/95 border border-slate-700/80 text-[10px] font-semibold shadow-sm flex items-center gap-1 max-w-full"
+            >
+              {data?.badgeText && (
+                <span className="text-[8px] font-bold uppercase px-1 py-0.2 rounded bg-slate-800 border border-slate-600/80 shrink-0">
+                  {data.badgeText}
+                </span>
+              )}
+              <span className="truncate">{data?.labelText}</span>
+            </div>
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </>
+  );
+}
+
 const nodeTypes = {
   architectureNode: ArchitectureNodeCard,
+};
+
+const edgeTypes = {
+  patternEdge: ArchitectureFlowEdge,
 };
 
 interface Props {
@@ -457,6 +579,13 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       data: {
         label: blueprint.orchestrator.name,
         nodeType: "orchestrator",
+        nodeTypeLabelOverride:
+          blueprint.topology.pattern === "swarm-p2p" ? "ENTRY PEER (P2P)" : null,
+        patternBadge: deriveNodePatternBadge(
+          blueprint,
+          "orchestrator",
+          blueprint.orchestrator.id
+        ),
         subtitle: blueprint.orchestrator.role,
         model: blueprint.orchestrator.model,
         resolvedModel: resolveNodeModel(
@@ -492,6 +621,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         data: {
           label: `${sa.name} (${sa.id})`,
           nodeType: "subagent",
+          patternBadge: deriveNodePatternBadge(blueprint, "subagent", sa.id),
           subtitle: getEffectiveRoleDescription(blueprint, sa),
           roleId,
           roleName: linkedRole?.name || null,
@@ -583,32 +713,57 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         (skillIds.has(e.source) && agentIds.has(e.target))
     );
 
+    const workflowPairCounts = new Set(workflowEdges.map((e) => `${e.source}->${e.target}`));
+
     const flowEdges: Edge[] = [
       ...workflowEdges.map((e, idx) => {
         const stepNum = idx + 1;
-        const isLoop = e.max_loops > 1 && !e.required;
-        const strokeColor = isLoop
-          ? "#f59e0b"
-          : e.required
-          ? "#38bdf8"
-          : "#94a3b8";
+        const vis = getEdgeVisualConfig(e);
+        const hasOpposite = workflowPairCounts.has(`${e.target}->${e.source}`);
+        const effectiveType: EdgeType =
+          e.edge_type || (e.max_loops > 1 && !e.required ? "loopback" : "handoff");
+        const curveOffset =
+          vis.defaultCurveOffset !== 0
+            ? vis.defaultCurveOffset
+            : hasOpposite
+            ? e.source < e.target
+              ? 28
+              : -28
+            : 0;
+        const labelText = `#${stepNum} ${e.condition}${e.max_loops > 1 ? ` (≤${e.max_loops}x)` : ""}`;
+
         return {
           id: e.id,
+          type: "patternEdge",
           source: agentCanvasKey(e.source),
           target: agentCanvasKey(e.target),
-          label: `#${stepNum} ${e.condition}${e.max_loops > 1 ? ` (≤${e.max_loops}x)` : ""}`,
-          animated: true,
+          animated: vis.animated,
           style: {
-            stroke: strokeColor,
+            stroke: vis.stroke,
             strokeWidth: 2.2,
+            ...(vis.strokeDasharray ? { strokeDasharray: vis.strokeDasharray } : {}),
           },
-          labelStyle: { fill: "#e2e8f0", fontSize: 11, fontWeight: 600 },
-          labelBgStyle: { fill: "#0f172a", fillOpacity: 0.9 },
-          labelBgPadding: [6, 3] as [number, number],
-          labelBgBorderRadius: 6,
+          ...(vis.bidirectional
+            ? {
+                markerStart: {
+                  type: MarkerType.ArrowClosed,
+                  color: vis.stroke,
+                },
+              }
+            : {}),
           markerEnd: {
             type: MarkerType.ArrowClosed,
-            color: strokeColor,
+            color: vis.stroke,
+          },
+          data: {
+            labelText,
+            edgeType: effectiveType,
+            artifactSchema: e.artifact_schema || null,
+            badgeText: vis.badgeText,
+            labelColor: vis.labelColor,
+            curveOffset,
+            stroke: vis.stroke,
+            strokeDasharray: vis.strokeDasharray,
           },
         };
       }),
@@ -748,13 +903,21 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       return initialNodesAndEdges.flowEdges.map((nextEdge) => {
         const prev = prevById.get(nextEdge.id);
         if (!prev) return nextEdge;
+        const prevData = (prev.data || {}) as Partial<PatternEdgeData>;
+        const nextData = (nextEdge.data || {}) as Partial<PatternEdgeData>;
         const unchanged =
+          prev.type === nextEdge.type &&
           prev.source === nextEdge.source &&
           prev.target === nextEdge.target &&
           prev.label === nextEdge.label &&
           prev.animated === nextEdge.animated &&
           prev.style?.stroke === nextEdge.style?.stroke &&
-          prev.style?.strokeDasharray === nextEdge.style?.strokeDasharray;
+          prev.style?.strokeDasharray === nextEdge.style?.strokeDasharray &&
+          Boolean(prev.markerStart) === Boolean(nextEdge.markerStart) &&
+          prevData.labelText === nextData.labelText &&
+          prevData.edgeType === nextData.edgeType &&
+          (prevData.artifactSchema || null) === (nextData.artifactSchema || null) &&
+          (prevData.curveOffset ?? 0) === (nextData.curveOffset ?? 0);
         if (unchanged) return prev;
         return {
           ...nextEdge,
@@ -1189,6 +1352,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodesDelete={onNodesDelete}
@@ -1199,6 +1363,28 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         fitView
         fitViewOptions={FIT_VIEW_OPTIONS}
       >
+        <Panel position="top-left">
+          {(() => {
+            const pMeta = PATTERN_META[blueprint.topology.pattern];
+            const capSummary = formatPatternCapabilitySummary(
+              blueprint.topology.pattern,
+              blueprint.topology.pattern_config
+            );
+            return (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 backdrop-blur-sm border border-slate-700/80 shadow-lg text-[11px]">
+                <span
+                  className={`inline-flex items-center gap-1 font-bold px-2 py-0.5 rounded-full border ${
+                    pMeta?.accentBadge || "bg-slate-800 text-slate-200 border-slate-700"
+                  }`}
+                >
+                  <Layers className="w-3 h-3" />
+                  {pMeta?.shortLabel || blueprint.topology.pattern}
+                </span>
+                <span className="text-slate-300 font-mono text-[10px]">{capSummary}</span>
+              </div>
+            );
+          })()}
+        </Panel>
         <Background color="#1e293b" gap={22} size={1.5} />
         <Controls className="!bg-slate-900 !border-slate-700 !rounded-lg" />
         <MiniMap

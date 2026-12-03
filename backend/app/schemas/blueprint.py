@@ -11,6 +11,71 @@ from app.utils.unicode import SanitizedBaseModel, sanitize_unicode_data
 
 HarnessType = Literal["claude_code", "antigravity", "opencode"]
 
+LegacyTopologyPattern = Literal[
+    "solo",
+    "sequential-pipeline",
+    "generator-verifier-loop",
+    "parallel-swarm",
+    "router-dispatcher",
+    "hierarchical-custom",
+]
+
+CanonicalTopologyPattern = Literal[
+    "orchestrator-workers",
+    "gated-verification",
+    "planner-worker",
+    "artifact-only-pipeline",
+    "swarm-p2p",
+    "debate-consensus",
+    "neuro-symbolic",
+]
+
+TopologyPattern = Literal[
+    "solo",
+    "sequential-pipeline",
+    "generator-verifier-loop",
+    "parallel-swarm",
+    "router-dispatcher",
+    "hierarchical-custom",
+    "orchestrator-workers",
+    "gated-verification",
+    "planner-worker",
+    "artifact-only-pipeline",
+    "swarm-p2p",
+    "debate-consensus",
+    "neuro-symbolic",
+]
+
+EdgeType = Literal[
+    "handoff",
+    "return",
+    "loopback",
+    "peer",
+    "gate_pass",
+    "gate_escalate",
+    "artifact",
+    "tool_signal",
+]
+
+CANONICAL_TOPOLOGY_PATTERNS: tuple[str, ...] = (
+    "orchestrator-workers",
+    "gated-verification",
+    "planner-worker",
+    "artifact-only-pipeline",
+    "swarm-p2p",
+    "debate-consensus",
+    "neuro-symbolic",
+)
+
+LEGACY_TOPOLOGY_PATTERNS: tuple[str, ...] = (
+    "solo",
+    "sequential-pipeline",
+    "generator-verifier-loop",
+    "parallel-swarm",
+    "router-dispatcher",
+    "hierarchical-custom",
+)
+
 SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -257,6 +322,122 @@ class HookSpec(SanitizedBaseModel):
     )
 
 
+class PatternConfig(SanitizedBaseModel):
+    """Typed pattern-specific configuration & runtime guardrails for canonical agentic architectures."""
+
+    # orchestrator-workers
+    parallel_dispatch: bool = Field(default=True)
+    aggregation_strategy: str = Field(default="synthesized_merge")
+    return_channel: str = Field(default="task_ledger")
+
+    # gated-verification & shared deterministic gate
+    score_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    max_iterations: int = Field(default=5, ge=1, le=50)
+    escalation_target: str = Field(default="human_review")
+    deterministic_checks: List[str] = Field(default_factory=list)
+    verification_commands: List[str] = Field(default_factory=list)
+    run_deterministic_gate: bool = Field(default=False)
+
+    # planner-worker
+    context_bounded_trees: bool = Field(default=True)
+    tree_node_types: List[str] = Field(default_factory=lambda: ["AND", "OR", "LEAF"])
+    max_tree_depth: int = Field(default=3, ge=1, le=20)
+    isolated_worker_context: bool = Field(default=True)
+
+    # artifact-only-pipeline
+    strict_schema_handoff: bool = Field(default=True)
+    no_shared_history: bool = Field(default=True)
+    artifact_schemas: Dict[str, str] = Field(default_factory=dict)
+
+    # swarm-p2p
+    decentralized_entry: bool = Field(default=True)
+    blackboard_enabled: bool = Field(default=True)
+    blackboard_path: str = Field(default=".harness-eval/blackboard.md")
+    max_peer_handoffs: int = Field(default=8, ge=1, le=100)
+    deadlock_guard: bool = Field(default=True)
+
+    # debate-consensus
+    max_debate_rounds: int = Field(default=3, ge=1, le=20)
+    consensus_rule: Literal["judge_verdict", "majority", "unanimous"] = Field(default="judge_verdict")
+    require_adversarial_challenge: bool = Field(default=True)
+
+    # neuro-symbolic
+    max_repair_cycles: int = Field(default=5, ge=1, le=50)
+    signal_types: List[str] = Field(
+        default_factory=lambda: ["exit_code", "stderr", "ast_diff", "sast_report"]
+    )
+
+    @field_validator(
+        "deterministic_checks",
+        "verification_commands",
+        "tree_node_types",
+        "signal_types",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_none_lists(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+    @field_validator("artifact_schemas", mode="before")
+    @classmethod
+    def _coerce_none_dict(cls, v: Any) -> Any:
+        return {} if v is None else v
+
+
+PATTERN_CONFIG_FIELD_GROUPS: Dict[str, tuple[str, ...]] = {
+    "orchestrator-workers": ("parallel_dispatch", "aggregation_strategy", "return_channel"),
+    "gated-verification": (
+        "score_threshold",
+        "max_iterations",
+        "escalation_target",
+        "deterministic_checks",
+        "verification_commands",
+        "run_deterministic_gate",
+    ),
+    "planner-worker": (
+        "context_bounded_trees",
+        "tree_node_types",
+        "max_tree_depth",
+        "isolated_worker_context",
+    ),
+    "artifact-only-pipeline": (
+        "strict_schema_handoff",
+        "no_shared_history",
+        "artifact_schemas",
+    ),
+    "swarm-p2p": (
+        "decentralized_entry",
+        "blackboard_enabled",
+        "blackboard_path",
+        "max_peer_handoffs",
+        "deadlock_guard",
+    ),
+    "debate-consensus": (
+        "max_debate_rounds",
+        "consensus_rule",
+        "require_adversarial_challenge",
+    ),
+    "neuro-symbolic": (
+        "max_repair_cycles",
+        "signal_types",
+        "verification_commands",
+        "run_deterministic_gate",
+    ),
+}
+
+
+def compact_pattern_config_dict(pattern: str, cfg: PatternConfig) -> Dict[str, Any]:
+    """Return pattern-relevant config fields plus any field differing from PatternConfig defaults."""
+    defaults = PatternConfig().model_dump(mode="json")
+    current = cfg.model_dump(mode="json")
+    relevant = set(PATTERN_CONFIG_FIELD_GROUPS.get(pattern, ()))
+    return {
+        key: val
+        for key, val in current.items()
+        if key in relevant or val != defaults.get(key)
+    }
+
+
 class TopologyEdge(SanitizedBaseModel):
     id: str = Field(..., description="Unique edge ID")
     source: str = Field(..., description="Source node ID (orchestrator, subagent, skill)")
@@ -276,23 +457,48 @@ class TopologyEdge(SanitizedBaseModel):
         le=20,
         description="Max allowed cyclic transitions along this edge (for Critic->Coder retry loops)",
     )
+    edge_type: EdgeType = Field(
+        default="handoff",
+        description="Semantic relationship type for workflow and canonical architecture edges",
+    )
+    artifact_schema: Optional[str] = Field(
+        default=None,
+        description="Compact schema/contract name carried across artifact edges",
+    )
+
+    @field_validator("edge_type", mode="before")
+    @classmethod
+    def _coerce_edge_type(cls, v: Any) -> Any:
+        if v is None:
+            return "handoff"
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned if cleaned else "handoff"
+        return v
+
+    @field_validator("artifact_schema", mode="before")
+    @classmethod
+    def _normalize_artifact_schema(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
 
 
 class TopologySpec(SanitizedBaseModel):
-    pattern: Literal[
-        "solo",
-        "sequential-pipeline",
-        "generator-verifier-loop",
-        "parallel-swarm",
-        "router-dispatcher",
-        "hierarchical-custom",
-    ] = Field(default="generator-verifier-loop")
+    pattern: TopologyPattern = Field(default="generator-verifier-loop")
     enforcement_mode: Literal["prompt", "hook", "dual"] = Field(
         default="dual",
         description="Whether topology is enforced via system prompts, runtime state-machine hooks, or both",
     )
     entry_node: str = Field(default="root_orchestrator")
     edges: List[TopologyEdge] = Field(default_factory=list)
+    pattern_config: PatternConfig = Field(default_factory=PatternConfig)
+
+    @field_validator("pattern_config", mode="before")
+    @classmethod
+    def _coerce_pattern_config(cls, v: Any) -> Any:
+        return {} if v is None else v
 
 
 class NodePosition(SanitizedBaseModel):
@@ -572,7 +778,15 @@ class AgentArchitecture(SanitizedBaseModel):
                 if not cond or generic_handoff_re.match(cond):
                     cond = f"Applies /{tgt}"
                 norm_edge = edge.model_copy(
-                    update={"source": src, "target": tgt, "condition": cond, "required": False, "max_loops": 1}
+                    update={
+                        "source": src,
+                        "target": tgt,
+                        "condition": cond,
+                        "required": False,
+                        "max_loops": 1,
+                        "edge_type": "handoff",
+                        "artifact_schema": None,
+                    }
                 )
                 skill_items.append((edge.order, idx, norm_edge))
                 continue
@@ -594,6 +808,8 @@ class AgentArchitecture(SanitizedBaseModel):
                         "condition": cond,
                         "required": False,
                         "max_loops": 1,
+                        "edge_type": "handoff",
+                        "artifact_schema": None,
                     }
                 )
                 skill_items.append((edge.order, idx, norm_edge))

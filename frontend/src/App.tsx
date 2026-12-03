@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  BookOpen,
   Bot,
   CheckCircle2,
   Code2,
@@ -11,6 +12,7 @@ import {
   FileCode2,
   FolderOutput,
   GitCompare,
+  HelpCircle,
   Layers,
   Loader2,
   Lock,
@@ -38,8 +40,22 @@ import {
 } from "./components/ArchitectureCanvas";
 import { AgentMcpConfigPanel } from "./components/AgentMcpConfigPanel";
 import { AgentRoleConfigPanel } from "./components/AgentRoleConfigPanel";
+import { ArchitecturePatternModal } from "./components/ArchitecturePatternModal";
 import { CreateAgentModal } from "./components/CreateAgentModal";
+import { PatternConfigPanel } from "./components/PatternConfigPanel";
 import { RolesManagerPanel } from "./components/RolesManagerPanel";
+import { UserGuideDrawer } from "./components/UserGuideDrawer";
+import {
+  TAB_TO_GUIDE_CHAPTER,
+  type UserGuideChapterId,
+} from "./data/userGuideContent";
+import {
+  CANONICAL_PATTERNS,
+  DEFAULT_PATTERN_CONFIGS,
+  EDGE_TYPE_LABELS,
+  LEGACY_PATTERNS,
+  PATTERN_META,
+} from "./utils/patterns";
 import { AVAILABLE_AGENT_TOOLS } from "./utils/roles";
 import {
   type ParsedMcpServerSpec,
@@ -59,6 +75,7 @@ import type {
   AgentArchitecture,
   AppUserConfig,
   CompilationResult,
+  EdgeType,
   HarnessModelsConfig,
   HarnessType,
   MCPCatalogItem,
@@ -69,6 +86,7 @@ import type {
   SubagentSpec,
   TaskSpec,
   TelemetryEvent,
+  TopologyPattern,
 } from "./types";
 
 type ActiveTab = "studio" | "tasks" | "runner" | "evaluation" | "compare" | "advisor";
@@ -98,6 +116,11 @@ export default function App() {
   const [focusedAgentMcpId, setFocusedAgentMcpId] = useState<string | null>(null);
   const [mcpCatalog, setMcpCatalog] = useState<MCPCatalogItem[]>([]);
   const [showCreateAgentModal, setShowCreateAgentModal] = useState<boolean>(false);
+  const [showPatternModal, setShowPatternModal] = useState<boolean>(false);
+  const [initialGalleryPatternId, setInitialGalleryPatternId] = useState<TopologyPattern | undefined>(undefined);
+  const [showUserGuide, setShowUserGuide] = useState<boolean>(false);
+  const [userGuideChapter, setUserGuideChapter] = useState<UserGuideChapterId | null>(null);
+  const [isApplyingPattern, setIsApplyingPattern] = useState<boolean>(false);
   const [studioRightPanel, setStudioRightPanel] = useState<
     "inspector" | "roles" | "commands" | "yaml" | "compiled" | "models"
   >("inspector");
@@ -147,6 +170,56 @@ export default function App() {
     setFocusedAgentMcpId(mcpId);
     setStudioRightPanel("inspector");
   }, []);
+
+  const openUserGuide = useCallback(
+    (explicitChapter?: UserGuideChapterId) => {
+      setUserGuideChapter(explicitChapter ?? TAB_TO_GUIDE_CHAPTER[activeTab]);
+      setShowUserGuide(true);
+    },
+    [activeTab]
+  );
+
+  const openPatternGalleryFromGuide = useCallback((patternId: TopologyPattern) => {
+    setShowUserGuide(false);
+    setInitialGalleryPatternId(patternId);
+    setActiveTab("studio");
+    setShowPatternModal(true);
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (showUserGuide) {
+          e.preventDefault();
+          setShowUserGuide(false);
+        }
+        return;
+      }
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        if (target) {
+          const tag = target.tagName;
+          if (
+            tag === "INPUT" ||
+            tag === "TEXTAREA" ||
+            tag === "SELECT" ||
+            target.isContentEditable
+          ) {
+            return;
+          }
+        }
+        e.preventDefault();
+        setShowUserGuide((prev) => {
+          if (!prev) {
+            setUserGuideChapter(TAB_TO_GUIDE_CHAPTER[activeTab]);
+          }
+          return !prev;
+        });
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [showUserGuide, activeTab]);
 
   // Save / Save-As Blueprint modal & collapsible left sidebar state
   const [showSaveBlueprintModal, setShowSaveBlueprintModal] = useState<boolean>(false);
@@ -1940,6 +2013,15 @@ export default function App() {
             </button>
           </div>
           <button
+            type="button"
+            onClick={() => openUserGuide()}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 hover:border-cyan-500/70 text-cyan-300 hover:text-white text-xs font-semibold transition-colors cursor-pointer"
+            title="Open Interactive User Guide (Shortcut: ?)"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>? Guide</span>
+          </button>
+          <button
             onClick={handleStartRun}
             disabled={isRunBlocking || !selectedBlueprint || !selectedTask}
             title={
@@ -2002,11 +2084,14 @@ export default function App() {
                     Blueprints ({blueprints.length})
                   </button>
                   <button
-                    onClick={() => openSaveBlueprintModal(true)}
+                    onClick={() => {
+                      setInitialGalleryPatternId(undefined);
+                      setShowPatternModal(true);
+                    }}
                     className="flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/60 text-indigo-300 text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                    title="Clone selected blueprint with a custom name"
+                    title="Create a new architecture from canonical patterns or clone current"
                   >
-                    <Plus className="w-3 h-3" /> New / Clone
+                    <Plus className="w-3 h-3" /> New Architecture
                   </button>
                 </div>
 
@@ -2219,19 +2304,29 @@ export default function App() {
 
               {/* Section 3: Topology Pattern & Enforcement Mode */}
               <div>
-                <button
-                  onClick={() =>
-                    setSidebarSections((s) => ({ ...s, topology: !s.topology }))
-                  }
-                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-300 hover:text-white bg-slate-900/80 cursor-pointer"
-                >
-                  <span className="flex items-center gap-1.5">
+                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-slate-900/80">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSidebarSections((s) => ({ ...s, topology: !s.topology }))
+                    }
+                    className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300 hover:text-white cursor-pointer"
+                  >
                     <span className="text-slate-500 text-[10px]">
                       {sidebarSections.topology ? "▾" : "▸"}
                     </span>
                     Topology &amp; Enforcement
-                  </span>
-                </button>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openUserGuide("architecture")}
+                    className="p-0.5 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                    title="Architecture Patterns, Edge Types & Enforcement Guide"
+                    aria-label="Open Architecture & Topology Guide"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
                 {sidebarSections.topology && (
                   <div className="px-3.5 pb-4 pt-1 space-y-2.5">
@@ -2239,24 +2334,113 @@ export default function App() {
                       <label className="block text-[11px] text-slate-400 mb-1">Topology Pattern</label>
                       <select
                         value={selectedBlueprint.topology.pattern}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextPattern = e.target.value as TopologyPattern;
+                          const defaults = DEFAULT_PATTERN_CONFIGS[nextPattern] || {};
+                          const existingCfg = selectedBlueprint.topology.pattern_config || {};
                           handleCanvasBlueprintChange({
                             ...selectedBlueprint,
                             topology: {
                               ...selectedBlueprint.topology,
-                              pattern: e.target.value as AgentArchitecture["topology"]["pattern"],
+                              pattern: nextPattern,
+                              pattern_config: { ...defaults, ...existingCfg },
                             },
-                          })
-                        }
+                          });
+                        }}
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs"
                       >
-                        <option value="solo">solo (Single Agent)</option>
-                        <option value="sequential-pipeline">sequential-pipeline</option>
-                        <option value="generator-verifier-loop">generator-verifier-loop (Actor-Critic)</option>
-                        <option value="parallel-swarm">parallel-swarm</option>
-                        <option value="router-dispatcher">router-dispatcher</option>
-                        <option value="hierarchical-custom">hierarchical-custom</option>
+                        <optgroup label="Canonical Architectures (7)">
+                          {CANONICAL_PATTERNS.map((p) => (
+                            <option key={p} value={p}>
+                              {PATTERN_META[p].label}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="Classic Topologies">
+                          {LEGACY_PATTERNS.map((p) => (
+                            <option key={p} value={p}>
+                              {PATTERN_META[p].label}
+                            </option>
+                          ))}
+                        </optgroup>
                       </select>
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800/90 space-y-1.5">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+                        Apply Pattern Scaffold
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isApplyingPattern}
+                          onClick={async () => {
+                            if (!selectedBlueprint) return;
+                            setIsApplyingPattern(true);
+                            try {
+                              const res = await api.createBlueprintFromPattern({
+                                pattern_id: selectedBlueprint.topology.pattern,
+                                existing_blueprint: selectedBlueprint,
+                                apply_mode: "rewire_topology",
+                                pattern_config: selectedBlueprint.topology.pattern_config,
+                                save: false,
+                              });
+                              handleCanvasBlueprintChange(res.blueprint);
+                              notify(
+                                `Rewired edges & hooks for '${PATTERN_META[selectedBlueprint.topology.pattern]?.shortLabel || selectedBlueprint.topology.pattern}'`
+                              );
+                            } catch (err: unknown) {
+                              notify(err instanceof Error ? err.message : "Failed to rewire topology", "err");
+                            } finally {
+                              setIsApplyingPattern(false);
+                            }
+                          }}
+                          className="px-2 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                          title="Keep existing subagents and rewire edges & hooks to match this pattern"
+                        >
+                          Rewire Edges &amp; Hooks
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isApplyingPattern}
+                          onClick={async () => {
+                            if (!selectedBlueprint) return;
+                            if (
+                              selectedBlueprint.subagents.length > 0 &&
+                              !window.confirm(
+                                `Replace existing ${selectedBlueprint.subagents.length} subagent(s) with the canonical '${selectedBlueprint.topology.pattern}' scaffold? (Skills and Independent MCPs will be preserved.)`
+                              )
+                            ) {
+                              return;
+                            }
+                            setIsApplyingPattern(true);
+                            try {
+                              const res = await api.createBlueprintFromPattern({
+                                pattern_id: selectedBlueprint.topology.pattern,
+                                existing_blueprint: selectedBlueprint,
+                                apply_mode: "full_scaffold",
+                                pattern_config: selectedBlueprint.topology.pattern_config,
+                                save: false,
+                              });
+                              handleCanvasBlueprintChange(res.blueprint);
+                              setSelectedNodeId(
+                                makeCanvasNodeKey("orchestrator", res.blueprint.orchestrator.id)
+                              );
+                              notify(
+                                `Applied Full Pattern Scaffold for '${PATTERN_META[selectedBlueprint.topology.pattern]?.shortLabel || selectedBlueprint.topology.pattern}'`
+                              );
+                            } catch (err: unknown) {
+                              notify(err instanceof Error ? err.message : "Failed to apply scaffold", "err");
+                            } finally {
+                              setIsApplyingPattern(false);
+                            }
+                          }}
+                          className="px-2 py-1.5 rounded-md bg-indigo-950/90 hover:bg-indigo-900 border border-indigo-700/60 text-indigo-200 text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                          title="Replace subagents/edges with the canonical pattern scaffold (preserves metadata, skills & MCPs)"
+                        >
+                          Full Pattern Scaffold
+                        </button>
+                      </div>
                     </div>
 
                     <div>
@@ -2406,7 +2590,9 @@ export default function App() {
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold uppercase tracking-wider text-indigo-400">
-                          Root Orchestrator Config
+                          {selectedBlueprint.topology.pattern === "swarm-p2p"
+                            ? "Entry Peer Config (Decentralized P2P)"
+                            : "Root Orchestrator Config"}
                         </span>
                         <span className="font-mono text-[11px] text-slate-400">
                           {selectedBlueprint.orchestrator.id}
@@ -4024,6 +4210,10 @@ export default function App() {
 
                     return (
                       <div className="pt-3 border-t border-slate-800 space-y-4">
+                        <PatternConfigPanel
+                          blueprint={selectedBlueprint}
+                          onUpdateBlueprint={handleCanvasBlueprintChange}
+                        />
                         {/* 1. Agent-to-Agent Workflow Handoff Edges */}
                         <div>
                           <div className="text-xs font-bold uppercase tracking-wider text-cyan-300 mb-2">
@@ -4081,7 +4271,7 @@ export default function App() {
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
                                     <button
                                       onClick={() =>
                                         commitEdges(
@@ -4101,6 +4291,27 @@ export default function App() {
                                       {edge.required ? "Required" : "Conditional"}
                                     </button>
                                     <select
+                                      value={edge.edge_type || "handoff"}
+                                      onChange={(e) =>
+                                        commitEdges(
+                                          workflowEdges.map((ed) =>
+                                            ed.id === edge.id
+                                              ? { ...ed, edge_type: e.target.value as EdgeType }
+                                              : ed
+                                          ),
+                                          skillEdges
+                                        )
+                                      }
+                                      className="bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 text-[10px] text-indigo-200 font-mono"
+                                      title="Semantic workflow edge type"
+                                    >
+                                      {(Object.keys(EDGE_TYPE_LABELS) as EdgeType[]).map((et) => (
+                                        <option key={et} value={et}>
+                                          {EDGE_TYPE_LABELS[et]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <select
                                       value={edge.max_loops}
                                       onChange={(e) =>
                                         commitEdges(
@@ -4115,7 +4326,7 @@ export default function App() {
                                       className="bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 text-[10px] text-slate-300"
                                       title="Max retry loops along this edge"
                                     >
-                                      {[1, 2, 3, 5, 10].map((n) => (
+                                      {[1, 2, 3, 5, 8, 10].map((n) => (
                                         <option key={n} value={n}>
                                           ≤{n}x
                                         </option>
@@ -4133,10 +4344,36 @@ export default function App() {
                                           skillEdges
                                         )
                                       }
-                                      className="flex-1 min-w-0 bg-slate-900/60 border border-slate-800/80 rounded px-2 py-0.5 text-[11px] text-slate-300 focus:text-white focus:border-cyan-600 outline-none"
+                                      className="flex-1 min-w-[120px] bg-slate-900/60 border border-slate-800/80 rounded px-2 py-0.5 text-[11px] text-slate-300 focus:text-white focus:border-cyan-600 outline-none"
                                       placeholder="Trigger / handoff condition..."
                                     />
                                   </div>
+                                  {(edge.edge_type === "artifact" ||
+                                    Boolean(edge.artifact_schema) ||
+                                    selectedBlueprint.topology.pattern === "artifact-only-pipeline") && (
+                                    <div>
+                                      <input
+                                        value={edge.artifact_schema || ""}
+                                        onChange={(e) =>
+                                          commitEdges(
+                                            workflowEdges.map((ed) =>
+                                              ed.id === edge.id
+                                                ? {
+                                                    ...ed,
+                                                    artifact_schema: e.target.value.trim()
+                                                      ? e.target.value
+                                                      : null,
+                                                  }
+                                                : ed
+                                            ),
+                                            skillEdges
+                                          )
+                                        }
+                                        placeholder="Artifact schema contract (e.g. WHAT/WHY/HOW Functional Plan Schema)"
+                                        className="w-full bg-indigo-950/35 border border-indigo-800/60 rounded px-2 py-1 font-mono text-[10px] text-indigo-200 focus:border-indigo-500 outline-none"
+                                      />
+                                    </div>
+                                  )}
                                 </div>
                               ))}
                             </div>
@@ -5158,9 +5395,20 @@ export default function App() {
         {activeTab === "tasks" && (
           <div className="flex-1 flex overflow-hidden">
             <aside className="w-80 border-r border-slate-800 bg-slate-900/60 p-4 space-y-2.5 overflow-y-auto shrink-0">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Benchmark Tasks ({tasks.length})
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                    Benchmark Tasks ({tasks.length})
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openUserGuide("tasks")}
+                    className="p-0.5 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                    title="Benchmark Tasks & Verifiers Guide"
+                    aria-label="Open Benchmark Tasks Guide"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </button>
                 </div>
                 <button
                   onClick={() => setShowNewTaskTemplates((v) => !v)}
@@ -5901,15 +6149,26 @@ export default function App() {
             {/* Left Launchpad & Run History */}
             <aside className="w-80 border-r border-slate-800 bg-slate-900/60 p-4 flex flex-col gap-4 overflow-y-auto shrink-0">
               <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="text-xs font-bold uppercase tracking-wider text-indigo-400">
                     Launch Isolated Sandbox Run
                   </div>
-                  {isRunBlocking && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold uppercase">
-                      <Loader2 className="w-2.5 h-2.5 animate-spin" /> Locked
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1.5">
+                    {isRunBlocking && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold uppercase">
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" /> Locked
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openUserGuide("runner")}
+                      className="p-0.5 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800/80 transition-colors cursor-pointer"
+                      title="Execution Runner, Pre-Flight Checks & Live Telemetry Guide"
+                      aria-label="Open Execution Runner Guide"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">Architecture Blueprint</label>
@@ -6469,6 +6728,15 @@ export default function App() {
                   </div>
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
+                      onClick={() => openUserGuide("evaluation")}
+                      className="p-2 rounded-xl bg-slate-900 border border-slate-800 hover:border-cyan-500/60 text-slate-400 hover:text-cyan-300 transition-colors cursor-pointer"
+                      title="4-Layer Evaluation Scorecard & Pricing Guide"
+                      aria-label="Open Evaluation Scorecard Guide"
+                    >
+                      <HelpCircle className="w-4 h-4" />
+                    </button>
+                    <button
                       onClick={() => {
                         setActiveTab("advisor");
                         handleLoadAdvisor(false);
@@ -6689,8 +6957,16 @@ export default function App() {
                 </div>
               </>
             ) : (
-              <div className="text-center py-20 text-slate-400">
-                Execute a run first to inspect its 4-Layer Evaluation Scorecard.
+              <div className="text-center py-20 text-slate-400 space-y-3">
+                <div>Execute a run first to inspect its 4-Layer Evaluation Scorecard.</div>
+                <button
+                  type="button"
+                  onClick={() => openUserGuide("evaluation")}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-cyan-500/60 text-cyan-300 hover:text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  Open Evaluation Scorecard Guide
+                </button>
               </div>
             )}
           </div>
@@ -6708,12 +6984,23 @@ export default function App() {
                   Select 2 or more runs below to compare Composite Scores, Per-Node Tokens, Latency, and Handoff Adherence
                 </p>
               </div>
-              <button
-                onClick={handleRunComparison}
-                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" /> Recompute A/B Matrix
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openUserGuide("compare-advisor")}
+                  className="p-2 rounded-xl bg-slate-900 border border-slate-800 hover:border-cyan-500/60 text-slate-400 hover:text-cyan-300 transition-colors cursor-pointer"
+                  title="A/B Matrix & AI Advisor Guide"
+                  aria-label="Open A/B Matrix Guide"
+                >
+                  <HelpCircle className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={handleRunComparison}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Recompute A/B Matrix
+                </button>
+              </div>
             </div>
 
             {/* Run Multi-Selector */}
@@ -6858,61 +7145,72 @@ export default function App() {
                   Analyzes execution telemetry, verifier failures, and subagent token distribution to propose an actionable v2 YAML blueprint diff.
                 </p>
               </div>
-              {activeRun && (
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => handleLoadAdvisor(true)}
-                    disabled={isLoadingAdvisor}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" /> Re-Analyze Trace
-                  </button>
-                  <button
-                    onClick={() => handleApplyAdvisorPatch(false)}
-                    disabled={!advisorSuggestion}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Apply Patch to `{advisorSuggestion?.architecture_id}` (v
-                    {advisorSuggestion?.proposed_version})
-                  </button>
-                  <button
-                    onClick={() => handleApplyAdvisorPatch(true)}
-                    disabled={!advisorSuggestion}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Save as New v2 Blueprint
-                  </button>
-                  <button
-                    onClick={async () => {
-                      if (!activeRun || !advisorSuggestion) return;
-                      try {
-                        const applied = await api.applyAdvisorSuggestion(activeRun.id);
-                        const targetFolder = exportDir.trim() || activeRun.sandbox_path;
-                        const exp = await api.exportBlueprint(
-                          applied.metadata.id,
-                          activeRun.harness,
-                          targetFolder,
-                          activeRun.task_id
-                        );
-                        setBlueprints(await api.listBlueprints());
-                        await handleSelectBlueprint(applied.metadata.id);
-                        notify(
-                          `Applied v${applied.metadata.version} patch AND re-deployed ${exp.files_written.length} updated ${activeRun.harness} files to ${exp.target_directory}!`
-                        );
-                      } catch (err: unknown) {
-                        notify(err instanceof Error ? err.message : "Failed to re-deploy patch", "err");
-                      }
-                    }}
-                    disabled={!advisorSuggestion}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs cursor-pointer"
-                  >
-                    <FolderOutput className="w-3.5 h-3.5" />
-                    Apply Patch & Re-Deploy to Project
-                  </button>
-                </div>
-              )}
+              <div className="flex items-center gap-2 flex-wrap justify-end">
+                <button
+                  type="button"
+                  onClick={() => openUserGuide("compare-advisor")}
+                  className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-cyan-500/60 text-slate-400 hover:text-cyan-300 transition-colors cursor-pointer"
+                  title="A/B Matrix & AI Advisor Guide"
+                  aria-label="Open AI Advisor Guide"
+                >
+                  <HelpCircle className="w-4 h-4" />
+                </button>
+                {activeRun && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => handleLoadAdvisor(true)}
+                      disabled={isLoadingAdvisor}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> Re-Analyze Trace
+                    </button>
+                    <button
+                      onClick={() => handleApplyAdvisorPatch(false)}
+                      disabled={!advisorSuggestion}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Apply Patch to `{advisorSuggestion?.architecture_id}` (v
+                      {advisorSuggestion?.proposed_version})
+                    </button>
+                    <button
+                      onClick={() => handleApplyAdvisorPatch(true)}
+                      disabled={!advisorSuggestion}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Save as New v2 Blueprint
+                    </button>
+                    <button
+                      onClick={async () => {
+                        if (!activeRun || !advisorSuggestion) return;
+                        try {
+                          const applied = await api.applyAdvisorSuggestion(activeRun.id);
+                          const targetFolder = exportDir.trim() || activeRun.sandbox_path;
+                          const exp = await api.exportBlueprint(
+                            applied.metadata.id,
+                            activeRun.harness,
+                            targetFolder,
+                            activeRun.task_id
+                          );
+                          setBlueprints(await api.listBlueprints());
+                          await handleSelectBlueprint(applied.metadata.id);
+                          notify(
+                            `Applied v${applied.metadata.version} patch AND re-deployed ${exp.files_written.length} updated ${activeRun.harness} files to ${exp.target_directory}!`
+                          );
+                        } catch (err: unknown) {
+                          notify(err instanceof Error ? err.message : "Failed to re-deploy patch", "err");
+                        }
+                      }}
+                      disabled={!advisorSuggestion}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs cursor-pointer"
+                    >
+                      <FolderOutput className="w-3.5 h-3.5" />
+                      Apply Patch & Re-Deploy to Project
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {advisorSuggestion ? (
@@ -7617,6 +7915,44 @@ export default function App() {
           onCreateAgent={handleCreateAgentWithMcp}
         />
       )}
+      <ArchitecturePatternModal
+        isOpen={showPatternModal}
+        initialPatternId={initialGalleryPatternId}
+        existingBlueprintIds={blueprints.map((b) => b.metadata.id)}
+        currentBlueprint={selectedBlueprint}
+        targetHarness={runHarness}
+        onClose={() => {
+          setShowPatternModal(false);
+          setInitialGalleryPatternId(undefined);
+        }}
+        onCreatedBlueprint={async (created) => {
+          latestBlueprintRef.current = created.blueprint;
+          setSelectedBlueprint(created.blueprint);
+          setRawYaml(created.raw_yaml);
+          setFocusedAgentMcpId(null);
+          setSelectedNodeId(
+            makeCanvasNodeKey("orchestrator", created.blueprint.orchestrator.id)
+          );
+          setBlueprints(await api.listBlueprints());
+          setSaveStatus("saved");
+          notify(
+            `Created architecture '${created.blueprint.metadata.name}' (${created.blueprint.topology.pattern})`
+          );
+        }}
+        onCloneCurrentBlueprint={() => openSaveBlueprintModal(true)}
+      />
+      <UserGuideDrawer
+        isOpen={showUserGuide}
+        initialChapter={userGuideChapter}
+        activeTab={activeTab}
+        onClose={() => setShowUserGuide(false)}
+        onNavigateTab={(tab) => {
+          setActiveTab(tab);
+          if (tab === "compare") handleRunComparison();
+          if (tab === "advisor" && activeRun) handleLoadAdvisor(false);
+        }}
+        onOpenPatternGallery={openPatternGalleryFromGuide}
+      />
     </div>
   );
 }

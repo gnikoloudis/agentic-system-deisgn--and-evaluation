@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, HTTPException
 
 from app.compilers import compile_architecture, deploy_compiled_files
@@ -21,7 +21,17 @@ from app.db.storage import (
     save_blueprint,
     yaml_to_blueprint,
 )
-from app.schemas.blueprint import AgentArchitecture, CompilationResult, HarnessType
+from app.patterns import (
+    apply_pattern_to_blueprint,
+    build_blueprint_from_pattern,
+    list_pattern_definitions,
+)
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    CompilationResult,
+    HarnessType,
+    validate_safe_slug_id,
+)
 from app.schemas.evaluation import RunRecordSchema
 from app.utils.unicode import SanitizedBaseModel
 
@@ -48,9 +58,82 @@ class ExportToDirectoryRequest(SanitizedBaseModel):
     task_id: Optional[str] = None
 
 
+class CreateFromPatternRequest(SanitizedBaseModel):
+    pattern_id: str
+    id: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
+    target_harness: HarnessType = "antigravity"
+    pattern_config: Optional[Dict[str, Any]] = None
+    save: bool = True
+    existing_blueprint: Optional[AgentArchitecture] = None
+    apply_mode: Literal["config_only", "rewire_topology", "full_scaffold"] = "full_scaffold"
+
+
 @router.get("", response_model=List[AgentArchitecture])
 def api_list_blueprints() -> List[AgentArchitecture]:
     return list_blueprints()
+
+
+@router.get("/patterns")
+def api_list_patterns(include_legacy: bool = False) -> Dict[str, Any]:
+    """List the 7 canonical agentic architecture patterns (and optionally legacy patterns)."""
+    canonical = [p.model_dump(mode="json") for p in list_pattern_definitions(include_legacy=False)]
+    legacy = (
+        [
+            p.model_dump(mode="json")
+            for p in list_pattern_definitions(include_legacy=True)
+            if p.category == "legacy"
+        ]
+        if include_legacy
+        else []
+    )
+    return {
+        "patterns": canonical,
+        "legacy_patterns": legacy,
+        "total": len(canonical),
+    }
+
+
+@router.post("/from-pattern", response_model=BlueprintWithYamlResponse)
+def api_create_from_pattern(req: CreateFromPatternRequest) -> BlueprintWithYamlResponse:
+    """Scaffold a new blueprint from a canonical pattern or apply a pattern to an existing blueprint."""
+    try:
+        if req.existing_blueprint is not None:
+            bp = apply_pattern_to_blueprint(
+                req.existing_blueprint,
+                pattern_id=req.pattern_id,
+                mode=req.apply_mode,
+                pattern_config_overrides=req.pattern_config,
+            )
+            meta_updates: Dict[str, Any] = {}
+            if req.id and req.id.strip():
+                meta_updates["id"] = validate_safe_slug_id(req.id, kind="blueprint")
+            if req.name and req.name.strip():
+                meta_updates["name"] = req.name.strip()
+            if req.description is not None and req.description.strip():
+                meta_updates["description"] = req.description.strip()
+            if meta_updates:
+                bp.metadata = bp.metadata.model_copy(update=meta_updates)
+        else:
+            bp = build_blueprint_from_pattern(
+                pattern_id=req.pattern_id,
+                blueprint_id=req.id,
+                name=req.name,
+                description=req.description,
+                target_harness=req.target_harness,
+                pattern_config_overrides=req.pattern_config,
+            )
+
+        if req.save:
+            saved_bp, yaml_str, path = save_blueprint(bp)
+            return BlueprintWithYamlResponse(blueprint=saved_bp, raw_yaml=yaml_str, file_path=str(path))
+
+        bp.normalize_topology_edges()
+        raw_yaml = blueprint_to_yaml(bp)
+        return BlueprintWithYamlResponse(blueprint=bp, raw_yaml=raw_yaml, file_path="")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid pattern request: {exc}") from exc
 
 
 @router.get("/mcp-catalog")

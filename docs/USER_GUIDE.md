@@ -134,12 +134,22 @@ Follow these 6 simple steps in the Web Studio (`http://localhost:5173`) to compl
 ## Part 3: Deep-Dive Reference for Every Tab
 
 ### Tab 1: Architecture Studio (Visual Canvas & Inspector)
+- **In-App Interactive User Guide (`? Guide` / `?` Shortcut)**:
+  - Click **`? Guide`** in the top-right header (or press **`?`** outside any text input; **`Esc`** closes) to open the searchable 8-chapter User Guide drawer with **Practical** vs. **Technical** mode toggle, **6-Step Pipeline** launcher, A–Z Glossary, and contextual **`?`** triggers across every tab.
+- **7 Canonical Architecture Patterns & Pattern Gallery (`+ New Architecture`)**:
+  - Click **`+ New Architecture`** in the left sidebar (or launch from the User Guide's *"Which Architecture Should I Pick?"* helper) to scaffold any of the 7 canonical patterns: `orchestrator-workers`, `gated-verification`, `planner-worker`, `artifact-only-pipeline`, `swarm-p2p`, `debate-consensus`, and `neuro-symbolic`, each with tunable `pattern_config` parameters.
 - **Adding Nodes**:
-  - Click **`+ Add Subagent Node`** in the left sidebar to spawn a new specialist subagent on the canvas.
-  - Click **`+ Add Lifecycle Guardrail Hook`** to add a `PreToolUse`, `PostToolUse`, `SubagentStop`, or `Stop` guardrail rule.
-- **Wiring Handoff Edges**:
+  - Click **`Subagent`** or **`+ Agent + MCP`** in the left sidebar to spawn a new specialist subagent on the canvas.
+  - Click **`Guardrail`** to add a `PreToolUse`, `PostToolUse`, `SubagentStop`, `Stop`, or `UserPromptSubmit` guardrail rule, **`Skill`** for `SKILL.md` / folder bundles, or **`Independent MCP`** / **`Import Independent MCP JSON`** for shared external tool nodes.
+- **Wiring Handoff Edges (8 Semantic Edge Types)**:
   - Hover over the bottom handle (dot) of any node on the canvas, click and drag a line to the top handle of another node.
-  - This creates a directed handoff rule in the **Workflow Handoff Edges** list in the right inspector.
+  - This creates a directed rule in **Workflow Handoff Edges** supporting 8 edge types (`handoff`, `return`, `loopback`, `peer`, `gate_pass`, `gate_escalate`, `artifact`, `tool_signal`), explicit `1..N` ordering, `Required` vs. `Conditional` toggles, and `max_loops` caps.
+- **Roles Manager (`Roles` Sub-Tab & `role_id`)**:
+  - Open the **`Roles`** sub-tab in the right panel (`RolesManagerPanel`) to define reusable `RoleSpec` templates once (compiled into `## Role Definition` inside subagent prompts) with default model tiers, tools, and permissions, then link subagents via `role_id`.
+  - If a subagent references a missing `role_id`, the amber **Unresolved role_id** banner offers one-click **`Create Role`** or **`Unlink`**.
+- **MCP Scopes: Embedded (`embedded_mcp_servers`) vs. Independent (`mcp_servers`)**:
+  - Attach **Embedded MCPs** privately inside an individual agent's Inspector (`embedded_mcp_servers`, auto-namespaced if identical raw IDs appear on multiple agents), or wire **Independent MCPs** as shared purple canvas nodes (`mcp_servers`).
+  - Paste standard `{"mcpServers": {...}}` configs via the JSON Importer (with automatic `"/path/to/directory"` → `"${WORKSPACE}"` replacement) and promote or move/clone MCPs between Embedded and Independent scopes in one click.
 - **Permission Guardrails (`Read-Only` vs `Write: ON`)**:
   - For a multi-agent setup, uncheck **`Allow Direct File Write`** on the `Root Orchestrator` and on your `Planner` / `Verifier` subagents, leaving it checked **only** on your `Coder` subagent.
   - This guarantees the Root Orchestrator cannot bypass your subagents and edit code itself.
@@ -422,3 +432,47 @@ When your **OpenCode workspace** lives in one folder (e.g. `tba_opencode_workspa
    - Open **Tab 6 (`6. AI Advisor (v2 Diff)`)** to inspect project-specific diagnoses and the proposed `v1.1.0` YAML patch (or manually adjust prompts, skills, hooks, and per-subagent models in **Tab 1**).
 5. **Step 5 — Re-Deploy & Repeat**:
    - Click **`Apply Patch & Re-Deploy to Project`** in **Tab 6** (or **`1. Deploy & Link Docs`** in **Tab 1**) to push the upgraded agents back into `tba_opencode_workspace`, re-run in OpenCode, and compare `v1.0.0` vs. `v1.1.0` in **Tab 5 (`5. A/B Matrix`)**!
+
+---
+
+## Part 9: Model Context Protocol (MCP) Server & All 17 Exposed Tools
+
+HarnessForge exposes a **FastMCP server** (`harnessforge-mcp` / `app.mcp.server`) so AI assistants inside **Claude Code**, **Antigravity**, or **OpenCode** can inspect catalogs, design custom architectures, manage MCP scopes, deploy to workspaces, run benchmarks, evaluate deliverables, and request AI Advisor v2 diffs directly from chat.
+
+### 9.1 Copyable `mcp.json` Configuration
+
+Add the following entry to your harness's `mcp.json` (or run `.\.venv\Scripts\harnessforge.exe mcp start` / `--transport sse --port 8766`):
+
+```json
+{
+  "mcpServers": {
+    "harnessforge": {
+      "command": "d:/Python_Projects/Harness Evaluation Tool/backend/.venv/Scripts/python.exe",
+      "args": ["-m", "app.mcp.server"],
+      "cwd": "d:/Python_Projects/Harness Evaluation Tool/backend"
+    }
+  }
+}
+```
+
+### 9.2 Complete Reference of All 17 HarnessForge MCP Tools
+
+| Category | Tool Name | Purpose & Key Arguments |
+| :--- | :--- | :--- |
+| **Discovery** | `list_mcp_catalog` | Lists built-in MCP presets and host-detected MCP servers (`workspace_dir`). |
+| **Discovery** | `list_architecture_patterns` | Returns all 7 canonical patterns with trade-offs, capability pills, and `default_pattern_config`. |
+| **Discovery** | `list_blueprints_and_tasks` | Summarizes all saved blueprints (including MCP bindings) and benchmark tasks. |
+| **Discovery** | `inspect_blueprint` | Returns raw YAML, topology, roles, skills, commands, hooks, and MCP scope summary for `blueprint_id`. |
+| **Authoring** | `describe_and_build_system` | Scaffolds or constructs full custom `AgentArchitecture` blueprints from description, canonical/legacy pattern, custom orchestrator/subagents/roles/skills/commands/hooks/edges, `pattern_config_json`, and independent/embedded MCPs (`save=True`). |
+| **Authoring** | `save_blueprint` | Creates or upserts a validated blueprint from `blueprint_yaml` or `blueprint_spec` (preserving/populating layout). |
+| **Authoring** | `update_blueprint` | Deep-merges partial `patch_spec` or `patch_yaml` onto an existing blueprint (`merge_lists_by_id` option). |
+| **Authoring** | `delete_blueprint` | Deletes a saved blueprint YAML file by `blueprint_id`. |
+| **Authoring** | `validate_and_save_blueprint` | Schema-validates YAML or JSON spec, emits authoring warnings, populates layout, and persists to disk. |
+| **MCP Scope** | `upsert_blueprint_mcp_server` | Adds or updates an `independent` (shared) or `embedded` (private `owner_agent_id`) MCP server on a blueprint. |
+| **MCP Scope** | `convert_blueprint_mcp_scope` | Converts an MCP server between `embedded` and `independent` scopes (`keep_shared_copy` option). |
+| **MCP Scope** | `remove_blueprint_mcp_server` | Removes or detaches (`detach_only=True`) an independent or embedded MCP server from a blueprint. |
+| **Deploy** | `compile_and_deploy_system` | Compiles a persisted `blueprint_id` or inline YAML/spec for `claude_code`, `antigravity`, or `opencode`, deploys to `target_workspace_dir`, and optionally links `external_docs_dir`. |
+| **Benchmark** | `create_benchmark_task` | Creates and saves a new `TaskSpec` YAML (`task_id`, `verifiers_json`, `workspace_source`, `rubric_dimensions_json`). |
+| **Benchmark** | `run_benchmark_task` | Executes a benchmark task (`simulated_benchmark`, `headless`, or `interactive`) in an isolated sandbox. |
+| **Evaluate** | `evaluate_workspace_deliverables` | Evaluates a deployed workspace folder against a task's verifiers (or auto-synthesized checks) and returns the 4-layer scorecard. |
+| **Advise** | `get_advisor_recommendations` | Generates trace diagnoses (`critical`/`warning`/`optimization`) and a proposed v2 YAML diff for `run_id`. |

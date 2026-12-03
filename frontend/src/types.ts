@@ -121,6 +121,81 @@ export interface MCPCatalogResponse {
   host_detected_count: number;
 }
 
+export type TopologyPattern =
+  | "solo"
+  | "sequential-pipeline"
+  | "generator-verifier-loop"
+  | "parallel-swarm"
+  | "router-dispatcher"
+  | "hierarchical-custom"
+  | "orchestrator-workers"
+  | "gated-verification"
+  | "planner-worker"
+  | "artifact-only-pipeline"
+  | "swarm-p2p"
+  | "debate-consensus"
+  | "neuro-symbolic";
+
+export type EdgeType =
+  | "handoff"
+  | "return"
+  | "loopback"
+  | "peer"
+  | "gate_pass"
+  | "gate_escalate"
+  | "artifact"
+  | "tool_signal";
+
+export interface PatternConfig {
+  parallel_dispatch?: boolean;
+  aggregation_strategy?: string;
+  return_channel?: string;
+  score_threshold?: number;
+  max_iterations?: number;
+  escalation_target?: string;
+  deterministic_checks?: string[];
+  verification_commands?: string[];
+  run_deterministic_gate?: boolean;
+  context_bounded_trees?: boolean;
+  tree_node_types?: string[];
+  max_tree_depth?: number;
+  isolated_worker_context?: boolean;
+  strict_schema_handoff?: boolean;
+  no_shared_history?: boolean;
+  artifact_schemas?: Record<string, string>;
+  decentralized_entry?: boolean;
+  blackboard_enabled?: boolean;
+  blackboard_path?: string;
+  max_peer_handoffs?: number;
+  deadlock_guard?: boolean;
+  max_debate_rounds?: number;
+  consensus_rule?: "judge_verdict" | "majority" | "unanimous";
+  require_adversarial_challenge?: boolean;
+  max_repair_cycles?: number;
+  signal_types?: string[];
+}
+
+export interface PatternDefinition {
+  id: TopologyPattern;
+  name: string;
+  category: "canonical" | "legacy";
+  tagline: string;
+  summary: string;
+  control_topology: string;
+  communication_mechanism: string;
+  core_strength: string;
+  key_tradeoff: string;
+  mermaid_diagram: string;
+  capability_pills: string[];
+  default_pattern_config: PatternConfig;
+}
+
+export interface PatternsCatalogResponse {
+  patterns: PatternDefinition[];
+  legacy_patterns: PatternDefinition[];
+  total: number;
+}
+
 export interface TopologyEdge {
   id: string;
   source: string;
@@ -129,19 +204,16 @@ export interface TopologyEdge {
   order: number;
   required: boolean;
   max_loops: number;
+  edge_type?: EdgeType;
+  artifact_schema?: string | null;
 }
 
 export interface TopologySpec {
-  pattern:
-    | "solo"
-    | "sequential-pipeline"
-    | "generator-verifier-loop"
-    | "parallel-swarm"
-    | "router-dispatcher"
-    | "hierarchical-custom";
+  pattern: TopologyPattern;
   enforcement_mode: "prompt" | "hook" | "dual";
   entry_node: string;
   edges: TopologyEdge[];
+  pattern_config?: PatternConfig;
 }
 
 export interface AgentArchitecture {

@@ -9,7 +9,7 @@ from typing import List, Optional, Tuple
 import yaml
 
 from app.config import BLUEPRINTS_DIR, TASKS_DIR, ensure_directories
-from app.schemas.blueprint import AgentArchitecture, validate_safe_slug_id
+from app.schemas.blueprint import AgentArchitecture, compact_pattern_config_dict, validate_safe_slug_id
 from app.schemas.task import TaskSpec
 from app.utils.unicode import (
     read_text_sanitized,
@@ -57,6 +57,24 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
 
 def blueprint_to_yaml(blueprint: AgentArchitecture) -> str:
     data = sanitize_unicode_data(blueprint.model_dump(mode="json"))
+    topo = data.get("topology")
+    if isinstance(topo, dict):
+        compacted_cfg = compact_pattern_config_dict(
+            blueprint.topology.pattern,
+            blueprint.topology.pattern_config,
+        )
+        if compacted_cfg:
+            topo["pattern_config"] = compacted_cfg
+        else:
+            topo.pop("pattern_config", None)
+        edges = topo.get("edges")
+        if isinstance(edges, list):
+            for edge in edges:
+                if isinstance(edge, dict):
+                    if edge.get("edge_type") == "handoff":
+                        edge.pop("edge_type", None)
+                    if edge.get("artifact_schema") is None:
+                        edge.pop("artifact_schema", None)
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=100)
 
 
