@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="HarnessForge Multi-Harness Agent Architecture Design and Evaluation Studio">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#020617" />
+      <stop offset="55%" stop-color="#091124" />
+      <stop offset="100%" stop-color="#0f172a" />
+    </linearGradient>
+
+    <radialGradient id="indigoGlow" cx="22%" cy="28%" r="52%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.22" />
+      <stop offset="60%" stop-color="#6366f1" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="cyanGlow" cx="82%" cy="55%" r="48%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.20" />
+      <stop offset="60%" stop-color="#06b6d4" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="forgeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#06b6d4" />
+      <stop offset="100%" stop-color="#818cf8" />
+    </linearGradient>
+
+    <linearGradient id="formulaBorder" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#334155" />
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0.45" />
+    </linearGradient>
+
+    <pattern id="dotGrid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="9" cy="9" r="1.15" fill="#1e293b" />
+    </pattern>
+
+    <clipPath id="cardClip">
+      <rect x="4" y="4" width="1272" height="332" rx="20" />
+    </clipPath>
+
+    <clipPath id="graphClip">
+      <rect x="684" y="24" width="548" height="292" rx="16" />
+    </clipPath>
+
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8" />
+    </marker>
+
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b" />
+    </marker>
+  </defs>
+
+  <!-- Main Dark-Slate Card Container -->
+  <g clip-path="url(#cardClip)">
+    <rect x="4" y="4" width="1272" height="332" rx="20" fill="url(#bgGrad)" />
+    <rect x="4" y="4" width="1272" height="332" rx="20" fill="url(#indigoGlow)" />
+    <rect x="4" y="4" width="1272" height="332" rx="20" fill="url(#cyanGlow)" />
+  </g>
+  <rect x="4" y="4" width="1272" height="332" rx="20" fill="none" stroke="#1e293b" stroke-width="1.5" />
+
+  <!-- LEFT COLUMN (x=56..660) -->
+  <!-- Eyebrow Pill -->
+  <rect x="56" y="34" width="268" height="28" rx="14" fill="#1e1b4b" fill-opacity="0.85" stroke="#6366f1" stroke-opacity="0.65" stroke-width="1" />
+  <circle cx="74" cy="48" r="3.5" fill="#38bdf8" />
+  <text x="86" y="52" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="700" letter-spacing="1.2" fill="#c7d2fe">MULTI-HARNESS AGENT STUDIO</text>
+
+  <!-- Brand Title -->
+  <text x="56" y="120" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.4">
+    <tspan fill="#f8fafc">Harness</tspan><tspan fill="url(#forgeGrad)">Forge</tspan>
+  </text>
+
+  <!-- Concise Tagline (2 lines) -->
+  <text x="56" y="156" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400" fill="#cbd5e1">
+    Design multi-agent architectures visually or in YAML.
+  </text>
+  <text x="56" y="180" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="400" fill="#94a3b8">
+    Compile with dual-mode guardrails. Benchmark &amp; evolve.
+  </text>
+
+  <!-- 4 Platform Pills -->
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">
+    <!-- Claude Code -->
+    <rect x="56" y="206" width="114" height="30" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1" />
+    <circle cx="72" cy="221" r="3.5" fill="#f59e0b" />
+    <text x="82" y="225" fill="#e2e8f0">Claude Code</text>
+
+    <!-- Antigravity (agy) -->
+    <rect x="180" y="206" width="144" height="30" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1" />
+    <circle cx="196" cy="221" r="3.5" fill="#38bdf8" />
+    <text x="206" y="225" fill="#e2e8f0">Antigravity (agy)</text>
+
+    <!-- OpenCode -->
+    <rect x="334" y="206" width="102" height="30" rx="8" fill="#0f172a" stroke="#334155" stroke-width="1" />
+    <circle cx="350" cy="221" r="3.5" fill="#10b981" />
+    <text x="360" y="225" fill="#e2e8f0">OpenCode</text>
+
+    <!-- FastMCP · 18 Tools -->
+    <rect x="446" y="206" width="154" height="30" rx="8" fill="#0f172a" stroke="#6366f1" stroke-opacity="0.55" stroke-width="1" />
+    <circle cx="462" cy="221" r="3.5" fill="#a855f7" />
+    <text x="472" y="225" fill="#e9d5ff">FastMCP &#xB7; 18 Tools</text>
+  </g>
+
+  <!-- Bottom 4-Layer Scoring Formula Strip -->
+  <rect x="56" y="260" width="582" height="40" rx="10" fill="#070d1c" stroke="url(#formulaBorder)" stroke-width="1" />
+  <rect x="66" y="272" width="16" height="16" rx="4" fill="#0e7490" fill-opacity="0.35" stroke="#06b6d4" stroke-width="1" />
+  <text x="74" y="284" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#38bdf8">4L</text>
+  <text x="92" y="284.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.2" font-weight="600" fill="#e2e8f0">
+    45% Deterministic &#xB7; 20% Topology &#xB7; 15% Efficiency &#xB7; 20% Judge
+  </text>
+
+  <!-- RIGHT COLUMN (x=684..1232): React-Flow Mini Architecture Graph -->
+  <g clip-path="url(#graphClip)">
+    <rect x="684" y="24" width="548" height="292" rx="16" fill="#060c1a" />
+    <rect x="684" y="24" width="548" height="292" fill="url(#dotGrid)" />
+  </g>
+  <rect x="684" y="24" width="548" height="292" rx="16" fill="none" stroke="#1e293b" stroke-width="1.2" />
+
+  <!-- Connections & Attachments -->
+  <!-- MCP: code-graph -> planner (dashed purple) -->
+  <path d="M 776 80 C 776 108, 776 118, 776 144" fill="none" stroke="#a855f7" stroke-width="1.4" stroke-dasharray="4 3" opacity="0.85" />
+  <!-- root_orchestrator -> HOOK (dashed amber) -->
+  <path d="M 1038 66 L 1068 66" fill="none" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="4 3" opacity="0.85" />
+  <!-- planner -> SKILL (dashed emerald) -->
+  <path d="M 776 198 L 776 232" fill="none" stroke="#10b981" stroke-width="1.4" stroke-dasharray="4 3" opacity="0.85" />
+
+  <!-- Directed Cyan Topology Edges (#38bdf8) -->
+  <!-- root_orchestrator -> planner -->
+  <path d="M 910 92 C 865 114, 808 118, 788 142" fill="none" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)" />
+  <!-- planner -> coder -->
+  <path d="M 848 172 L 882 172" fill="none" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)" />
+  <!-- coder -> verifier -->
+  <path d="M 1030 172 L 1064 172" fill="none" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowCyan)" />
+
+  <!-- Dashed Amber Loopback Edge: verifier -> coder labeled REMEDIATE <=3x -->
+  <path d="M 1138 198 C 1138 238, 956 238, 956 202" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="5 3.5" marker-end="url(#arrowAmber)" />
+  <rect x="988" y="217" width="118" height="20" rx="10" fill="#0b1120" stroke="#f59e0b" stroke-opacity="0.75" stroke-width="1" />
+  <text x="1047" y="230.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="700" fill="#fbbf24">REMEDIATE &lt;=3x</text>
+
+  <!-- Node: MCP: code-graph (Purple #a855f7) -->
+  <g>
+    <rect x="706" y="44" width="142" height="36" rx="8" fill="#1e1033" stroke="#a855f7" stroke-width="1.3" />
+    <circle cx="720" cy="62" r="4" fill="#a855f7" />
+    <text x="731" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.2" font-weight="700" fill="#e9d5ff">MCP: code-graph</text>
+  </g>
+
+  <!-- Node: root_orchestrator (Indigo #6366f1) -->
+  <g>
+    <defs>
+      <clipPath id="orchClip">
+        <rect x="874" y="40" width="164" height="52" rx="10" />
+      </clipPath>
+    </defs>
+    <rect x="874" y="40" width="164" height="52" rx="10" fill="#141838" clip-path="url(#orchClip)" />
+    <rect x="874" y="40" width="164" height="5" fill="#6366f1" clip-path="url(#orchClip)" />
+    <rect x="874" y="40" width="164" height="52" rx="10" fill="none" stroke="#6366f1" stroke-width="1.8" />
+    <circle cx="890" cy="61" r="4" fill="#818cf8" />
+    <text x="900" y="65" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#f8fafc">root_orchestrator</text>
+    <text x="890" y="81" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.2" fill="#a5b4fc">ORCHESTRATOR &#xB7; default</text>
+  </g>
+
+  <!-- Badge: HOOK: PreToolUse block (Amber #f59e0b) -->
+  <g>
+    <rect x="1068" y="46" width="146" height="40" rx="8" fill="#231607" stroke="#f59e0b" stroke-width="1.3" />
+    <circle cx="1081" cy="60" r="3.5" fill="#f59e0b" />
+    <text x="1090" y="63.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#fcd34d">HOOK: PreToolUse</text>
+    <text x="1081" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700" fill="#f59e0b">action: block</text>
+  </g>
+
+  <!-- Subagent 1: planner (Cyan #06b6d4) -->
+  <g>
+    <rect x="706" y="146" width="142" height="52" rx="10" fill="#0b1a2d" stroke="#06b6d4" stroke-width="1.6" />
+    <circle cx="721" cy="164" r="4" fill="#06b6d4" />
+    <text x="731" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#f8fafc">planner</text>
+    <text x="721" y="185" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#67e8f9">read-only &#xB7; reasoning</text>
+  </g>
+
+  <!-- Subagent 2: coder (Cyan #06b6d4) -->
+  <g>
+    <rect x="886" y="146" width="144" height="52" rx="10" fill="#0b1a2d" stroke="#06b6d4" stroke-width="1.6" />
+    <circle cx="901" cy="164" r="4" fill="#06b6d4" />
+    <text x="911" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#f8fafc">coder</text>
+    <text x="901" y="185" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#67e8f9">write + edit &#xB7; coding</text>
+  </g>
+
+  <!-- Subagent 3: verifier (Cyan #06b6d4) -->
+  <g>
+    <rect x="1068" y="146" width="146" height="52" rx="10" fill="#0b1a2d" stroke="#06b6d4" stroke-width="1.6" />
+    <circle cx="1083" cy="164" r="4" fill="#06b6d4" />
+    <text x="1093" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#f8fafc">verifier</text>
+    <text x="1083" y="185" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" fill="#67e8f9">pytest + diff &#xB7; fast</text>
+  </g>
+
+  <!-- Badge: SKILL (Emerald #10b981) -->
+  <g>
+    <rect x="706" y="232" width="142" height="32" rx="8" fill="#06261d" stroke="#10b981" stroke-width="1.3" />
+    <circle cx="720" cy="248" r="3.5" fill="#10b981" />
+    <text x="730" y="252" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" font-weight="700" fill="#6ee7b7">SKILL: /tdd-guide</text>
+  </g>
+
+  <!-- Floating Emerald Verdict Pill -->
+  <g>
+    <rect x="944" y="268" width="270" height="32" rx="16" fill="#052e22" stroke="#10b981" stroke-width="1.5" />
+    <circle cx="964" cy="284" r="4.5" fill="#10b981" />
+    <text x="977" y="288" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.8" font-weight="700" fill="#a7f3d0">96.4 / 100 &#xB7; VERDICT: PASS</text>
+  </g>
+</svg>
