@@ -658,6 +658,22 @@ hooks:
           "OpenCode targets: AGENTS.md, opencode.json, .opencode/agents/*.md, .opencode/skills/*/SKILL.md, .opencode/commands/*.md.",
         ],
       },
+      {
+        id: "arch-import-directory",
+        title: "Import Architecture from Directory (Import Folder)",
+        practicalSummary:
+          "Already have an existing AI project folder for Antigravity, Claude Code, OpenCode, or generic AGENTS.md? Click 'Import Folder' in the left Blueprints header to scan, preview, and open it on the visual canvas.",
+        practicalBullets: [
+          "Step 1 — Scan Directory: Enter a folder path, leave Harness on Auto-Detect (or pick explicitly), and keep Redact MCP Secrets & Link Skill Bundle Folders enabled.",
+          "Step 2 — Review & Open: Switch between detected harnesses or Antigravity plugins, inspect the inferred pattern rationale, edit Name/Slug ID (or toggle Overwrite), and click 'Import & Open on Canvas'.",
+        ],
+        technicalSummary:
+          "Reverse-compiler (`app.importers.directory_importer`) invokes POST /api/blueprints/import-directory/preview & /api/blueprints/import-directory with lossless `.harness-eval/topology_config.json` restoration when present or heuristic graph/pattern inference otherwise.",
+        technicalBullets: [
+          "Separates private embedded MCP servers (`<agent_id>__<mcp>` or Section 6b scope) from shared `blueprint.mcp_servers[]` and redacts literal `env`/`headers` secrets into `${ENV_VAR}` placeholders.",
+          "Reconstructs Antigravity `# Command: /<slug>` skills into `CommandSpec`, unwraps OpenCode `cwd` shell wrappers, and skips built-in HarnessForge skills (`verify-setup`, `evaluate-project`, `generate-tba-pack`).",
+        ],
+      },
     ],
   },
   {
@@ -958,11 +974,11 @@ verifiers:
     order: "07",
     title: "MCP Server & CLI Reference",
     shortTitle: "MCP & CLI",
-    subtitle: "All 17 MCP tools, mcp.json config, harnessforge CLI & harness playbooks",
+    subtitle: "All 18 MCP tools, mcp.json config, harnessforge CLI & harness playbooks",
     practicalSummary:
       "Prefer driving HarnessForge directly from your AI coding assistant or PowerShell? Connect HarnessForge as an MCP Server or use the `harnessforge` command-line tool.",
     technicalSummary:
-      "FastMCP server (`harnessforge-mcp` / `app.mcp.server`) exposing 17 architecture/MCP/task/evaluation tools over stdio or SSE, paired with the Typer CLI (`harnessforge`) and harness prompt playbooks.",
+      "FastMCP server (`harnessforge-mcp` / `app.mcp.server`) exposing 18 architecture/import/MCP/task/evaluation tools over stdio or SSE, paired with the Typer CLI (`harnessforge`) and harness prompt playbooks.",
     targetTab: "studio",
     targetTabLabel: "Return to Studio",
     sections: [
@@ -999,18 +1015,18 @@ verifiers:
         ],
       },
       {
-        id: "mcp-17-tools",
-        title: "All 17 HarnessForge MCP Tools",
+        id: "mcp-18-tools",
+        title: "All 18 HarnessForge MCP Tools",
         practicalSummary:
-          "Your AI assistant gains 17 tools grouped into Discovery, Blueprint Authoring, MCP Scope Management, Deployment, Benchmarking, Evaluation, and Coaching.",
+          "Your AI assistant gains 18 tools grouped into Discovery, Blueprint Authoring & Directory Import, MCP Scope Management, Deployment, Benchmarking, Evaluation, and Coaching.",
         practicalBullets: [
           "Discovery (4): list_mcp_catalog, list_architecture_patterns, list_blueprints_and_tasks, inspect_blueprint.",
-          "Authoring & CRUD (5): describe_and_build_system, save_blueprint, update_blueprint, delete_blueprint, validate_and_save_blueprint.",
+          "Authoring, CRUD & Directory Import (6): describe_and_build_system, save_blueprint, update_blueprint, delete_blueprint, validate_and_save_blueprint, import_blueprint_from_directory.",
           "MCP Scope Management (3): upsert_blueprint_mcp_server, convert_blueprint_mcp_scope, remove_blueprint_mcp_server.",
           "Deploy, Benchmark, Evaluate & Advise (5): compile_and_deploy_system, create_benchmark_task, run_benchmark_task, evaluate_workspace_deliverables, get_advisor_recommendations.",
         ],
         technicalSummary:
-          "Complete reference of all 17 `@mcp_server.tool()` endpoints in `backend/app/mcp/server.py`:",
+          "Complete reference of all 18 `@mcp_server.tool()` endpoints in `backend/app/mcp/server.py`:",
         technicalBullets: [
           "1. `list_mcp_catalog(workspace_dir='')` — Lists built-in presets and host-detected MCP servers.",
           "2. `list_architecture_patterns()` — Returns all 7 canonical patterns, trade-offs, and default_pattern_config.",
@@ -1025,10 +1041,11 @@ verifiers:
           "11. `convert_blueprint_mcp_scope(blueprint_id, mcp_id, target_scope, agent_id, keep_shared_copy)` — Converts MCPs between embedded and independent scopes.",
           "12. `remove_blueprint_mcp_server(blueprint_id, mcp_id, scope, agent_id, detach_only)` — Removes or detaches an MCP server.",
           "13. `compile_and_deploy_system(blueprint_id, harness, target_workspace_dir, external_docs_dir, ...)` — Compiles & deploys native files + external docs manifests.",
-          "14. `create_benchmark_task(task_id, name, description, prompt, verifiers_json, workspace_source, rubric_dimensions_json)` — Saves a new TaskSpec YAML.",
-          "15. `run_benchmark_task(blueprint_id, task_id, harness, mode, custom_prompt_override)` — Runs a sandboxed benchmark execution.",
-          "16. `evaluate_workspace_deliverables(target_workspace_dir, task_id, external_docs_dir)` — Evaluates a deployed folder and returns the 4-layer scorecard.",
-          "17. `get_advisor_recommendations(run_id)` — Generates AI Advisor diagnoses and proposed v2 YAML.",
+          "14. `import_blueprint_from_directory(directory_path, harness='auto', plugin_id='', blueprint_id='', name='', dry_run=False, overwrite=False, redact_secrets=True, link_skill_source_dirs=True)` — Reverse-compiles an existing project directory into a validated blueprint.",
+          "15. `create_benchmark_task(task_id, name, description, prompt, verifiers_json, workspace_source, rubric_dimensions_json)` — Saves a new TaskSpec YAML.",
+          "16. `run_benchmark_task(blueprint_id, task_id, harness, mode, custom_prompt_override)` — Runs a sandboxed benchmark execution.",
+          "17. `evaluate_workspace_deliverables(target_workspace_dir, task_id, external_docs_dir)` — Evaluates a deployed folder and returns the 4-layer scorecard.",
+          "18. `get_advisor_recommendations(run_id)` — Generates AI Advisor diagnoses and proposed v2 YAML.",
         ],
       },
       {
@@ -1047,6 +1064,7 @@ verifiers:
           "`harnessforge serve [--host 127.0.0.1] [--port 8765] [--reload]` — Start FastAPI backend server.",
           "`harnessforge list` — Print tables of available blueprints and benchmark tasks.",
           "`harnessforge compile <arch_id> --harness <claude_code|antigravity|opencode> [--output <dir>]` — Preview or deploy compiled native files.",
+          "`harnessforge import-dir <directory> [--harness auto|antigravity|claude_code|opencode|generic] [--plugin <id>] [--id <slug>] [--name <title>] [--dry-run] [--overwrite] [--redact/--no-redact] [--link-skills/--no-link-skills]` — Reverse-compile an existing directory into a blueprint YAML.",
           "`harnessforge run <arch_id> <task_id> --harness <...> [--mode simulated_benchmark|headless|interactive] [--advisor/--no-advisor]` — Execute & grade in sandbox.",
           "`harnessforge evaluate-dir <project_dir> [--task <task_id>]` — Score a deployed folder and generate AI Advisor diagnoses.",
           "`harnessforge mcp start [--transport stdio|sse] [--port 8766]` / `harnessforge mcp list` — Start FastMCP server or list MCP catalog.",
@@ -1063,6 +1081,9 @@ verifiers:
 
 # Compile & deploy to a project workspace
 .\\.venv\\Scripts\\harnessforge.exe compile planner-coder-verifier --harness opencode --output "D:\\MyProject"
+
+# Reverse-compile an existing directory into a blueprint
+.\\.venv\\Scripts\\harnessforge.exe import-dir "D:\\MyProject" --harness auto --dry-run
 
 # Run a benchmark and auto-advise
 .\\.venv\\Scripts\\harnessforge.exe run planner-coder-verifier bugfix-auth-token --harness claude_code
@@ -1232,7 +1253,7 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
     practicalDefinition:
       "A Model Context Protocol plug-in that connects AI specialists to tools like CodeGraph, GitHub, Figma, or databases (or exposes HarnessForge itself).",
     technicalDefinition:
-      "External `stdio`, `sse`, or `http` tool server; HarnessForge also exposes 17 authoring & evaluation tools via `harnessforge-mcp`.",
+      "External `stdio`, `sse`, or `http` tool server; HarnessForge also exposes 18 authoring, reverse-compilation & evaluation tools via `harnessforge-mcp`.",
   },
   {
     term: "Model Tier",

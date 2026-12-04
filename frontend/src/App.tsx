@@ -10,6 +10,7 @@ import {
   Code2,
   Cpu,
   FileCode2,
+  FolderInput,
   FolderOutput,
   GitCompare,
   HelpCircle,
@@ -42,6 +43,7 @@ import { AgentMcpConfigPanel } from "./components/AgentMcpConfigPanel";
 import { AgentRoleConfigPanel } from "./components/AgentRoleConfigPanel";
 import { ArchitecturePatternModal } from "./components/ArchitecturePatternModal";
 import { CreateAgentModal } from "./components/CreateAgentModal";
+import { ImportDirectoryModal } from "./components/ImportDirectoryModal";
 import { PatternConfigPanel } from "./components/PatternConfigPanel";
 import { RolesManagerPanel } from "./components/RolesManagerPanel";
 import { UserGuideDrawer } from "./components/UserGuideDrawer";
@@ -116,6 +118,7 @@ export default function App() {
   const [focusedAgentMcpId, setFocusedAgentMcpId] = useState<string | null>(null);
   const [mcpCatalog, setMcpCatalog] = useState<MCPCatalogItem[]>([]);
   const [showCreateAgentModal, setShowCreateAgentModal] = useState<boolean>(false);
+  const [showImportDirectoryModal, setShowImportDirectoryModal] = useState<boolean>(false);
   const [showPatternModal, setShowPatternModal] = useState<boolean>(false);
   const [initialGalleryPatternId, setInitialGalleryPatternId] = useState<TopologyPattern | undefined>(undefined);
   const [showUserGuide, setShowUserGuide] = useState<boolean>(false);
@@ -2071,28 +2074,39 @@ export default function App() {
             <aside className="w-80 border-r border-slate-800 bg-slate-900/60 flex flex-col shrink-0 overflow-y-auto">
               {/* Section 1: Architecture Blueprints */}
               <div className="border-b border-slate-800">
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-slate-900/80">
+                <div className="px-3 py-2.5 flex items-center justify-between gap-1.5 bg-slate-900/80">
                   <button
                     onClick={() =>
                       setSidebarSections((s) => ({ ...s, blueprints: !s.blueprints }))
                     }
-                    className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300 hover:text-white cursor-pointer"
+                    className="flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-300 hover:text-white cursor-pointer truncate min-w-0"
                   >
                     <span className="text-slate-500 text-[10px]">
                       {sidebarSections.blueprints ? "▾" : "▸"}
                     </span>
-                    Blueprints ({blueprints.length})
+                    <span className="truncate">Blueprints ({blueprints.length})</span>
                   </button>
-                  <button
-                    onClick={() => {
-                      setInitialGalleryPatternId(undefined);
-                      setShowPatternModal(true);
-                    }}
-                    className="flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/60 text-indigo-300 text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                    title="Create a new architecture from canonical patterns or clone current"
-                  >
-                    <Plus className="w-3 h-3" /> New Architecture
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={() => setShowImportDirectoryModal(true)}
+                      aria-label="Import Folder"
+                      className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-300 text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      title="Reverse-compile an existing Antigravity, Claude Code, OpenCode, or generic directory into a blueprint"
+                    >
+                      <FolderInput className="w-3 h-3" /> Import Folder
+                    </button>
+                    <button
+                      onClick={() => {
+                        setInitialGalleryPatternId(undefined);
+                        setShowPatternModal(true);
+                      }}
+                      aria-label="New Architecture"
+                      className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-indigo-950/80 hover:bg-indigo-900 border border-indigo-700/60 text-indigo-300 text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      title="Create a new architecture from canonical patterns or clone current"
+                    >
+                      <Plus className="w-3 h-3" /> New
+                    </button>
+                  </div>
                 </div>
 
                 {sidebarSections.blueprints && (
@@ -7940,6 +7954,31 @@ export default function App() {
           );
         }}
         onCloneCurrentBlueprint={() => openSaveBlueprintModal(true)}
+      />
+      <ImportDirectoryModal
+        isOpen={showImportDirectoryModal}
+        existingBlueprintIds={blueprints.map((b) => b.metadata.id)}
+        onClose={() => setShowImportDirectoryModal(false)}
+        onImported={async (imported) => {
+          if (autoSaveTimerRef.current) {
+            clearTimeout(autoSaveTimerRef.current);
+            autoSaveTimerRef.current = null;
+          }
+          pendingSaveBlueprintRef.current = null;
+          latestBlueprintRef.current = imported.blueprint;
+          setSelectedBlueprint(imported.blueprint);
+          setRawYaml(imported.raw_yaml);
+          setFocusedAgentMcpId(null);
+          setSelectedNodeId(
+            makeCanvasNodeKey("orchestrator", imported.blueprint.orchestrator.id)
+          );
+          setBlueprints(await api.listBlueprints());
+          setSaveStatus("saved");
+          setShowImportDirectoryModal(false);
+          notify(
+            `Imported '${imported.blueprint.metadata.name}' from ${imported.diagnostics.selected_harness} (${imported.blueprint.topology.pattern})`
+          );
+        }}
       />
       <UserGuideDrawer
         isOpen={showUserGuide}

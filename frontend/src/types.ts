@@ -498,3 +498,50 @@ export interface AppUserConfig {
   harness_locked: boolean;
   token_pricing: TokenPricingConfig;
 }
+
+export type ImportHarnessOption = "auto" | "antigravity" | "claude_code" | "opencode" | "generic";
+
+export interface DetectedPluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  plugin_dir: string;
+  has_topology_config: boolean;
+}
+
+export interface RedactedSecretEntry {
+  mcp_id: string;
+  field: "env" | "headers";
+  key: string;
+  replacement: string;
+}
+
+export interface DirectoryImportDiagnostics {
+  source_directory: string;
+  detected_harnesses: string[];
+  selected_harness: "antigravity" | "claude_code" | "opencode" | "generic";
+  available_plugins: DetectedPluginInfo[];
+  selected_plugin?: string | null;
+  used_topology_config: boolean;
+  inferred_pattern_reason: string;
+  discovered_files: string[];
+  redacted_secrets: RedactedSecretEntry[];
+  warnings: string[];
+}
+
+export interface DirectoryImportPreviewResponse {
+  blueprint: AgentArchitecture;
+  raw_yaml: string;
+  already_exists: boolean;
+  existing_blueprint_path?: string | null;
+  diagnostics: DirectoryImportDiagnostics;
+}
+
+export interface DirectoryImportCommitResponse {
+  blueprint: AgentArchitecture;
+  raw_yaml: string;
+  file_path: string;
+  action: "created" | "updated" | "preview";
+  diagnostics: DirectoryImportDiagnostics;
+}

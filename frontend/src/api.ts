@@ -6,9 +6,12 @@ import type {
   AppUserConfig,
   ClearStaleRunsResponse,
   CompilationResult,
+  DirectoryImportCommitResponse,
+  DirectoryImportPreviewResponse,
   EvaluationReport,
   HarnessModelsConfig,
   HarnessType,
+  ImportHarnessOption,
   MCPCatalogResponse,
   PatternConfig,
   PatternsCatalogResponse,
@@ -67,6 +70,33 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  previewImportDirectory: (payload: {
+    directory_path: string;
+    harness?: ImportHarnessOption;
+    plugin_id?: string | null;
+    blueprint_id?: string | null;
+    name?: string | null;
+    redact_secrets?: boolean;
+    link_skill_source_dirs?: boolean;
+  }) =>
+    request<DirectoryImportPreviewResponse>("/blueprints/import-directory/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importDirectory: (payload: {
+    directory_path: string;
+    harness?: ImportHarnessOption;
+    plugin_id?: string | null;
+    blueprint_id?: string | null;
+    name?: string | null;
+    overwrite?: boolean;
+    redact_secrets?: boolean;
+    link_skill_source_dirs?: boolean;
+  }) =>
+    request<DirectoryImportCommitResponse>("/blueprints/import-directory", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   getMcpCatalog: (workspaceDir?: string) =>
     request<MCPCatalogResponse>(
       workspaceDir

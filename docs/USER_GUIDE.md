@@ -136,8 +136,11 @@ Follow these 6 simple steps in the Web Studio (`http://localhost:5173`) to compl
 ### Tab 1: Architecture Studio (Visual Canvas & Inspector)
 - **In-App Interactive User Guide (`? Guide` / `?` Shortcut)**:
   - Click **`? Guide`** in the top-right header (or press **`?`** outside any text input; **`Esc`** closes) to open the searchable 8-chapter User Guide drawer with **Practical** vs. **Technical** mode toggle, **6-Step Pipeline** launcher, A–Z Glossary, and contextual **`?`** triggers across every tab.
-- **7 Canonical Architecture Patterns & Pattern Gallery (`+ New Architecture`)**:
-  - Click **`+ New Architecture`** in the left sidebar (or launch from the User Guide's *"Which Architecture Should I Pick?"* helper) to scaffold any of the 7 canonical patterns: `orchestrator-workers`, `gated-verification`, `planner-worker`, `artifact-only-pipeline`, `swarm-p2p`, `debate-consensus`, and `neuro-symbolic`, each with tunable `pattern_config` parameters.
+- **7 Canonical Architecture Patterns & Pattern Gallery (`+ New`)**:
+  - Click **`+ New`** in the left Blueprints sidebar (or launch from the User Guide's *"Which Architecture Should I Pick?"* helper) to scaffold any of the 7 canonical patterns: `orchestrator-workers`, `gated-verification`, `planner-worker`, `artifact-only-pipeline`, `swarm-p2p`, `debate-consensus`, and `neuro-symbolic`, each with tunable `pattern_config` parameters.
+- **Import Architecture from Directory (`Import Folder`)**:
+  - Click **`Import Folder`** in the left Blueprints sidebar header to reverse-compile an existing **Antigravity** (`.agents/plugins/*`, `GEMINI.md`), **Claude Code** (`CLAUDE.md`, `.claude/`, `.mcp.json`), **OpenCode** (`AGENTS.md`, `opencode.json`, `.opencode/`), or **Generic** (`AGENTS.md` / `mcp.json`) folder into a studio blueprint.
+  - Step 1 lets you pick the directory path, harness auto-detect or explicit override, **Redact MCP Secrets** (`${ENV_VAR}` placeholders), and **Link Skill Bundle Folders** (`source_dir` for multi-file skills); Step 2 lets you switch between detected harnesses/plugins, inspect lossless `topology_config.json` vs. heuristic pattern rationale, edit the Name/Slug ID (or toggle **Overwrite**), and click **`Import & Open on Canvas`**.
 - **Adding Nodes**:
   - Click **`Subagent`** or **`+ Agent + MCP`** in the left sidebar to spawn a new specialist subagent on the canvas.
   - Click **`Guardrail`** to add a `PreToolUse`, `PostToolUse`, `SubagentStop`, `Stop`, or `UserPromptSubmit` guardrail rule, **`Skill`** for `SKILL.md` / folder bundles, or **`Independent MCP`** / **`Import Independent MCP JSON`** for shared external tool nodes.
@@ -333,6 +336,7 @@ Everything you can do in the Web Studio can also be automated from PowerShell us
 | **Preview compiled files for Antigravity** | `.\.venv\Scripts\harnessforge.exe compile planner-coder-verifier --harness antigravity` |
 | **Preview compiled files for OpenCode** | `.\.venv\Scripts\harnessforge.exe compile planner-coder-verifier --harness opencode` |
 | **Deploy an architecture into a project folder** | `.\.venv\Scripts\harnessforge.exe compile planner-coder-verifier --harness claude_code --output "D:\MyProject"` |
+| **Import / reverse-compile a directory into a blueprint** | `.\.venv\Scripts\harnessforge.exe import-dir "D:\MyProject" --harness auto --dry-run` |
 | **Run a benchmark & AI Advisor from terminal** | `.\.venv\Scripts\harnessforge.exe run planner-coder-verifier bugfix-auth-token --harness claude_code` |
 | **Start the Backend API server** | `.\.venv\Scripts\harnessforge.exe serve --port 8765` |
 
@@ -435,9 +439,9 @@ When your **OpenCode workspace** lives in one folder (e.g. `tba_opencode_workspa
 
 ---
 
-## Part 9: Model Context Protocol (MCP) Server & All 17 Exposed Tools
+## Part 9: Model Context Protocol (MCP) Server & All 18 Exposed Tools
 
-HarnessForge exposes a **FastMCP server** (`harnessforge-mcp` / `app.mcp.server`) so AI assistants inside **Claude Code**, **Antigravity**, or **OpenCode** can inspect catalogs, design custom architectures, manage MCP scopes, deploy to workspaces, run benchmarks, evaluate deliverables, and request AI Advisor v2 diffs directly from chat.
+HarnessForge exposes a **FastMCP server** (`harnessforge-mcp` / `app.mcp.server`) so AI assistants inside **Claude Code**, **Antigravity**, or **OpenCode** can inspect catalogs, design custom architectures, reverse-compile directories, manage MCP scopes, deploy to workspaces, run benchmarks, evaluate deliverables, and request AI Advisor v2 diffs directly from chat.
 
 ### 9.1 Copyable `mcp.json` Configuration
 
@@ -455,7 +459,7 @@ Add the following entry to your harness's `mcp.json` (or run `.\.venv\Scripts\ha
 }
 ```
 
-### 9.2 Complete Reference of All 17 HarnessForge MCP Tools
+### 9.2 Complete Reference of All 18 HarnessForge MCP Tools
 
 | Category | Tool Name | Purpose & Key Arguments |
 | :--- | :--- | :--- |
@@ -468,6 +472,7 @@ Add the following entry to your harness's `mcp.json` (or run `.\.venv\Scripts\ha
 | **Authoring** | `update_blueprint` | Deep-merges partial `patch_spec` or `patch_yaml` onto an existing blueprint (`merge_lists_by_id` option). |
 | **Authoring** | `delete_blueprint` | Deletes a saved blueprint YAML file by `blueprint_id`. |
 | **Authoring** | `validate_and_save_blueprint` | Schema-validates YAML or JSON spec, emits authoring warnings, populates layout, and persists to disk. |
+| **Import** | `import_blueprint_from_directory` | Reverse-compiles an existing Antigravity, Claude Code, OpenCode, or generic directory into a validated blueprint (`dry_run`, `overwrite`, `redact_secrets`, `link_skill_source_dirs`). |
 | **MCP Scope** | `upsert_blueprint_mcp_server` | Adds or updates an `independent` (shared) or `embedded` (private `owner_agent_id`) MCP server on a blueprint. |
 | **MCP Scope** | `convert_blueprint_mcp_scope` | Converts an MCP server between `embedded` and `independent` scopes (`keep_shared_copy` option). |
 | **MCP Scope** | `remove_blueprint_mcp_server` | Removes or detaches (`detach_only=True`) an independent or embedded MCP server from a blueprint. |

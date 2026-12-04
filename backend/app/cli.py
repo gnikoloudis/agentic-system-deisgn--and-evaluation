@@ -1,4 +1,4 @@
-"""Typer CLI for HarnessForge (`harnessforge serve | list | compile | export | run | compare`)."""
+"""Typer CLI for HarnessForge (`harnessforge serve | list | compile | import-dir | run | evaluate-dir`)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from app.evaluator.advisor import (
     evaluate_completed_run,
     generate_advisor_suggestion,
 )
+from app.importers import import_architecture_from_directory
 from app.runner.executor import start_execution_run
 from app.schemas.blueprint import HarnessType
 from app.schemas.evaluation import RunMode
@@ -102,6 +103,113 @@ def cmd_compile(
         dest = Path(output_dir).resolve()
         deploy_compiled_files(res, dest)
         console.print(f"[bold green]Deployed {len(res.files)} files to {dest}[/bold green]")
+
+
+@app.command("import-dir")
+def cmd_import_dir(
+    directory: str = typer.Argument(
+        ...,
+        help="Path to a directory containing Claude Code, Antigravity, OpenCode, or generic AGENTS.md files",
+    ),
+    harness: str = typer.Option(
+        "auto",
+        "--harness",
+        "-t",
+        help="auto | antigravity | claude_code | opencode | generic",
+    ),
+    plugin: Optional[str] = typer.Option(
+        None,
+        "--plugin",
+        help="Specific Antigravity plugin ID under .agents/plugins/ when multiple plugins exist",
+    ),
+    blueprint_id: Optional[str] = typer.Option(
+        None,
+        "--id",
+        help="Override imported blueprint slug ID",
+    ),
+    name: Optional[str] = typer.Option(
+        None,
+        "--name",
+        help="Override imported blueprint display name",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview reverse-compilation without saving blueprints/*.yaml",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Overwrite existing blueprint YAML with the same ID",
+    ),
+    redact: bool = typer.Option(
+        True,
+        "--redact/--no-redact",
+        help="Redact literal MCP env/header secrets into ${ENV_VAR} placeholders",
+    ),
+    link_skills: bool = typer.Option(
+        True,
+        "--link-skills/--no-link-skills",
+        help="Link multi-file skill bundles via SkillSpec.source_dir",
+    ),
+) -> None:
+    """Reverse-compile an existing project directory into a HarnessForge architecture blueprint."""
+    init_db()
+    try:
+        res = import_architecture_from_directory(
+            directory_path=directory,
+            harness=harness,  # type: ignore[arg-type]
+            plugin_id=plugin,
+            blueprint_id=blueprint_id,
+            name=name,
+            overwrite=overwrite,
+            redact_secrets=redact,
+            link_skill_source_dirs=link_skills,
+            save=not dry_run,
+        )
+    except (FileNotFoundError, FileExistsError, ValueError) as exc:
+        console.print(f"[red]Import failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        console.print(f"[red]Unexpected import error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    bp = res.blueprint
+    diag = res.diagnostics
+    emb_count = len(bp.orchestrator.embedded_mcp_servers) + sum(
+        len(sa.embedded_mcp_servers) for sa in bp.subagents
+    )
+
+    table = Table(title=f"Directory Import ({res.action.upper()}): {bp.metadata.name}")
+    table.add_column("Field", style="cyan", no_wrap=True)
+    table.add_column("Value", style="bold")
+    table.add_row("Blueprint ID", bp.metadata.id)
+    table.add_row("Name", bp.metadata.name)
+    table.add_row("Selected Harness", diag.selected_harness)
+    table.add_row("Detected Harnesses", ", ".join(diag.detected_harnesses))
+    if diag.selected_plugin:
+        table.add_row("Selected Plugin", diag.selected_plugin)
+    table.add_row(
+        "Topology Pattern",
+        f"{bp.topology.pattern} ({'Lossless topology_config.json' if diag.used_topology_config else 'Inferred'})",
+    )
+    table.add_row("Enforcement Mode", bp.topology.enforcement_mode)
+    table.add_row("Orchestrator", f"{bp.orchestrator.id} ({bp.orchestrator.model})")
+    table.add_row("Subagents", ", ".join(sa.id for sa in bp.subagents) or "None")
+    table.add_row("Roles", ", ".join(r.id for r in bp.roles) or "None")
+    table.add_row("Skills", ", ".join(sk.id for sk in bp.skills) or "None")
+    table.add_row("Commands", ", ".join(f"/{c.id}" for c in bp.commands) or "None")
+    table.add_row("Hooks", ", ".join(h.id for h in bp.hooks) or "None")
+    table.add_row("Independent MCPs", ", ".join(m.id for m in bp.mcp_servers) or "None")
+    table.add_row("Embedded MCPs", str(emb_count))
+    table.add_row("Redacted Secrets", str(len(diag.redacted_secrets)))
+    table.add_row("File Path", res.file_path or "(dry-run preview — not written)")
+    console.print(table)
+
+    if diag.inferred_pattern_reason:
+        console.print(f"[dim]Pattern Rationale:[/dim] {diag.inferred_pattern_reason}")
+    for w in diag.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {w}")
 
 
 @app.command("run")

@@ -21,6 +21,12 @@ from app.db.storage import (
     save_blueprint,
     yaml_to_blueprint,
 )
+from app.importers import (
+    DirectoryImportDiagnostics,
+    ImportHarnessOption,
+    import_architecture_from_directory,
+    preview_import_directory,
+)
 from app.patterns import (
     apply_pattern_to_blueprint,
     build_blueprint_from_pattern,
@@ -68,6 +74,33 @@ class CreateFromPatternRequest(SanitizedBaseModel):
     save: bool = True
     existing_blueprint: Optional[AgentArchitecture] = None
     apply_mode: Literal["config_only", "rewire_topology", "full_scaffold"] = "full_scaffold"
+
+
+class ImportDirectoryRequest(SanitizedBaseModel):
+    directory_path: str
+    harness: ImportHarnessOption = "auto"
+    plugin_id: Optional[str] = None
+    blueprint_id: Optional[str] = None
+    name: Optional[str] = None
+    overwrite: bool = False
+    redact_secrets: bool = True
+    link_skill_source_dirs: bool = True
+
+
+class ImportDirectoryPreviewResponse(SanitizedBaseModel):
+    blueprint: AgentArchitecture
+    raw_yaml: str
+    already_exists: bool
+    existing_blueprint_path: Optional[str] = None
+    diagnostics: DirectoryImportDiagnostics
+
+
+class ImportDirectoryCommitResponse(SanitizedBaseModel):
+    blueprint: AgentArchitecture
+    raw_yaml: str
+    file_path: str
+    action: Literal["created", "updated", "preview"]
+    diagnostics: DirectoryImportDiagnostics
 
 
 @router.get("", response_model=List[AgentArchitecture])
@@ -156,6 +189,62 @@ def api_get_mcp_catalog(workspace_dir: Optional[str] = None) -> Dict[str, Any]:
         "presets_count": len(presets),
         "host_detected_count": len(host_detected),
     }
+
+
+@router.post("/import-directory/preview", response_model=ImportDirectoryPreviewResponse)
+def api_preview_import_directory(req: ImportDirectoryRequest) -> ImportDirectoryPreviewResponse:
+    """Scan an existing project directory and preview the reverse-compiled AgentArchitecture blueprint."""
+    try:
+        preview = preview_import_directory(
+            directory_path=req.directory_path,
+            harness=req.harness,
+            plugin_id=req.plugin_id,
+            blueprint_id=req.blueprint_id,
+            name=req.name,
+            redact_secrets=req.redact_secrets,
+            link_skill_source_dirs=req.link_skill_source_dirs,
+        )
+        return ImportDirectoryPreviewResponse(
+            blueprint=preview.blueprint,
+            raw_yaml=preview.raw_yaml,
+            already_exists=preview.already_exists,
+            existing_blueprint_path=preview.existing_blueprint_path,
+            diagnostics=preview.diagnostics,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/import-directory", response_model=ImportDirectoryCommitResponse)
+def api_import_directory(req: ImportDirectoryRequest) -> ImportDirectoryCommitResponse:
+    """Reverse-compile an existing project directory and save the resulting blueprint to blueprints/*.yaml."""
+    try:
+        res = import_architecture_from_directory(
+            directory_path=req.directory_path,
+            harness=req.harness,
+            plugin_id=req.plugin_id,
+            blueprint_id=req.blueprint_id,
+            name=req.name,
+            overwrite=req.overwrite,
+            redact_secrets=req.redact_secrets,
+            link_skill_source_dirs=req.link_skill_source_dirs,
+            save=True,
+        )
+        return ImportDirectoryCommitResponse(
+            blueprint=res.blueprint,
+            raw_yaml=res.raw_yaml,
+            file_path=res.file_path,
+            action=res.action,
+            diagnostics=res.diagnostics,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{architecture_id}", response_model=BlueprintWithYamlResponse)

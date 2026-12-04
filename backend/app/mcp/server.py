@@ -40,6 +40,7 @@ from app.db.storage import (
     yaml_to_task,
 )
 from app.evaluator.advisor import generate_advisor_suggestion
+from app.importers import import_architecture_from_directory
 from app.mcp.catalog import (
     get_all_available_mcp_servers,
     get_mcp_presets,
@@ -82,7 +83,8 @@ mcp_server = FastMCP(
         "`save_blueprint`, `update_blueprint`, `delete_blueprint`, `validate_and_save_blueprint`, "
         "custom-architecture `describe_and_build_system` (supporting canonical & classic patterns, pattern_config_json, "
         "custom orchestrator, subagents, roles, skills, commands, hooks, edges, independent & embedded MCPs with save=True "
-        "persistence by default), and `compile_and_deploy_system` (supporting blueprint_id or inline YAML/spec plus external_docs_dir)."
+        "persistence by default), `compile_and_deploy_system` (supporting blueprint_id or inline YAML/spec plus external_docs_dir), "
+        "and `import_blueprint_from_directory` (reverse-compiling existing Antigravity, Claude Code, OpenCode, or generic directories into blueprints)."
     ),
 )
 
@@ -2554,6 +2556,77 @@ def compile_and_deploy_system(
         },
         indent=2,
     )
+
+
+@mcp_server.tool()
+def import_blueprint_from_directory(
+    directory_path: str,
+    harness: str = "auto",
+    plugin_id: str = "",
+    blueprint_id: str = "",
+    name: str = "",
+    dry_run: bool = False,
+    overwrite: bool = False,
+    redact_secrets: bool = True,
+    link_skill_source_dirs: bool = True,
+) -> str:
+    """Reverse-compile an existing directory into a validated AgentArchitecture blueprint.
+
+    Detects Antigravity (.agents/plugins, GEMINI.md), Claude Code (CLAUDE.md, .claude/, .mcp.json),
+    OpenCode (AGENTS.md, opencode.json, .opencode/), or generic AGENTS.md/mcp.json layouts,
+    performs lossless restoration when `.harness-eval/topology_config.json` is present or heuristic
+    topology inference otherwise, separates embedded vs. independent MCP servers, and optionally
+    redacts literal MCP env/header secrets.
+
+    Args:
+        directory_path: Path to the directory to reverse-compile (absolute or relative to repo root).
+        harness: Harness mode ('auto', 'antigravity', 'claude_code', 'opencode', or 'generic').
+        plugin_id: Optional Antigravity plugin ID under .agents/plugins/ when multiple plugins exist.
+        blueprint_id: Optional slug ID override for the imported blueprint.
+        name: Optional human-readable display name override for the imported blueprint.
+        dry_run: When True, return preview YAML and diagnostics without writing blueprints/*.yaml.
+        overwrite: When True, allow replacing an existing blueprint with the same ID.
+        redact_secrets: Redact literal secrets in MCP env/headers into ${ENV_VAR} placeholders (default True).
+        link_skill_source_dirs: Link multi-file skill bundles via SkillSpec.source_dir (default True).
+
+    Returns:
+        JSON string containing status, blueprint_id, action, saved, yaml, MCP bindings, and import diagnostics.
+    """
+    _ensure_backend_ready()
+    try:
+        res = import_architecture_from_directory(
+            directory_path=directory_path,
+            harness=harness,  # type: ignore[arg-type]
+            plugin_id=plugin_id.strip() or None,
+            blueprint_id=blueprint_id.strip() or None,
+            name=name.strip() or None,
+            overwrite=overwrite,
+            redact_secrets=redact_secrets,
+            link_skill_source_dirs=link_skill_source_dirs,
+            save=not dry_run,
+        )
+        payload = _build_blueprint_response_payload(
+            res.blueprint,
+            clean_yaml=res.raw_yaml,
+            action=res.action,
+            file_path=Path(res.file_path) if res.file_path else None,
+            warnings=res.diagnostics.warnings,
+            saved=not dry_run,
+        )
+        payload["pattern"] = res.blueprint.topology.pattern
+        payload["selected_harness"] = res.diagnostics.selected_harness
+        payload["used_topology_config"] = res.diagnostics.used_topology_config
+        payload["diagnostics"] = res.diagnostics.model_dump(mode="json")
+        return json.dumps(payload, indent=2)
+    except Exception as exc:
+        return json.dumps(
+            {
+                "status": "error",
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+            },
+            indent=2,
+        )
 
 
 @mcp_server.tool()

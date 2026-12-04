@@ -124,6 +124,10 @@ harnessforge compile planner-coder-verifier --harness claude_code
 # Export/deploy an architecture directly into an external workspace directory
 harnessforge compile technical-business-analyst --harness antigravity --output "/path/to/target-workspace"
 
+# Reverse-compile an existing Antigravity, Claude Code, OpenCode, or generic directory into a blueprint
+harnessforge import-dir "/path/to/existing-project" --harness auto --dry-run
+harnessforge import-dir "/path/to/existing-project" --harness auto --overwrite
+
 # Run a benchmark task in an isolated sandbox and generate a 4-layer evaluation report
 harnessforge run planner-coder-verifier bugfix-auth-token --harness claude_code
 
@@ -153,12 +157,13 @@ HarnessForge exposes its full multi-agent design, compilation, deployment, bench
 9. **`convert_blueprint_mcp_scope`**: Converts an MCP server between `independent` and `embedded` ownership scopes with collision disambiguation and `keep_shared_copy` cloning support.
 10. **`remove_blueprint_mcp_server`**: Removes or detaches an `independent` or `embedded` MCP server from a saved blueprint.
 11. **`compile_and_deploy_system`**: Compiles a persisted `blueprint_id` or inline `blueprint_yaml`/`blueprint_spec` for `antigravity`, `claude_code`, or `opencode`, optionally injecting `external_docs_dir` Section 7 manifests, and deploys native configuration files into the target workspace.
-12. **`create_benchmark_task`**: Authors an evaluation benchmark task with deterministic verifiers (pytest, file presence, regex assertions, BA/INVEST checks) and LLM judge rubrics.
-13. **`run_benchmark_task`**: Launches an automated benchmark execution run in an isolated sandbox or workspace.
-14. **`evaluate_workspace_deliverables`**: Computes the 4-layer scorecard (deterministic verifiers, trajectory adherence, judge rating) on deliverables generated in a workspace.
-15. **`get_advisor_recommendations`**: Generates AI Architecture Advisor diagnostic findings and `v2` YAML diff upgrades.
-16. **`inspect_blueprint`**: Reads full YAML, parsed schema (`blueprint`), and metadata for an existing architecture.
-17. **`list_blueprints_and_tasks`**: Lists all available blueprints and benchmark tasks in the repository.
+12. **`import_blueprint_from_directory`**: Reverse-compiles an existing Antigravity, Claude Code, OpenCode, or generic `AGENTS.md`/`mcp.json` directory into a validated `AgentArchitecture` blueprint (lossless when `.harness-eval/topology_config.json` is present or heuristic otherwise), preserving embedded vs. independent MCP scopes and redacting literal MCP secrets (`dry_run=True` for preview).
+13. **`create_benchmark_task`**: Authors an evaluation benchmark task with deterministic verifiers (pytest, file presence, regex assertions, BA/INVEST checks) and LLM judge rubrics.
+14. **`run_benchmark_task`**: Launches an automated benchmark execution run in an isolated sandbox or workspace.
+15. **`evaluate_workspace_deliverables`**: Computes the 4-layer scorecard (deterministic verifiers, trajectory adherence, judge rating) on deliverables generated in a workspace.
+16. **`get_advisor_recommendations`**: Generates AI Architecture Advisor diagnostic findings and `v2` YAML diff upgrades.
+17. **`inspect_blueprint`**: Reads full YAML, parsed schema (`blueprint`), and metadata for an existing architecture.
+18. **`list_blueprints_and_tasks`**: Lists all available blueprints and benchmark tasks in the repository.
 
 ### MCP Configuration
 
@@ -223,6 +228,7 @@ npm run build
 │   │   ├── compilers/      # Native compilers for Claude Code, Antigravity & OpenCode + hook templates
 │   │   ├── db/             # SQLite persistence & YAML blueprint/task storage
 │   │   ├── evaluator/      # 4-layer evaluation engine, A/B comparator & AI Advisor
+│   │   ├── importers/      # Reverse-compilers importing Antigravity, Claude Code, OpenCode & generic dirs
 │   │   ├── runner/         # Isolated Git sandbox runner & stream-JSON transcript parsers
 │   │   └── schemas/        # Pydantic models for blueprints, tasks & evaluation reports
 │   ├── tests/              # End-to-end pytest suite
