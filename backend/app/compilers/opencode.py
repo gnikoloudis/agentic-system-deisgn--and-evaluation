@@ -17,9 +17,16 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from app.compilers.base import HarnessAdapter
-from app.compilers.hook_templates import generate_harness_eval_files
+from app.compilers.hook_templates import generate_harness_eval_bundle
 from app.config import settings
-from app.schemas.blueprint import AgentArchitecture, CompilationResult, CompiledFile, HarnessType
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    CompilationResult,
+    CompiledFile,
+    HarnessType,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
+)
 
 
 class OpenCodeAdapter(HarnessAdapter):
@@ -42,12 +49,14 @@ class OpenCodeAdapter(HarnessAdapter):
             render_subagent_system_prompt_body,
             resolve_compiled_mcp_registry,
             resolve_effective_skill_slug,
+            resolve_effective_skills_with_memory,
             resolve_mcp_args,
             resolve_mcp_cwd,
         )
 
         blueprint.normalize_topology_edges()
         registry = resolve_compiled_mcp_registry(blueprint)
+        effective_skills, _ = resolve_effective_skills_with_memory(blueprint)
 
         # 1. AGENTS.md (Root Orchestrator & Topology Routing Contract)
         agents_md_content = self.render_routing_contract_markdown(blueprint, compiled_registry=registry)
@@ -171,7 +180,7 @@ class OpenCodeAdapter(HarnessAdapter):
 
         # 3. Skills & Commands -> .opencode/skills/<slug>/** (including references/scripts/assets) + .opencode/command/<slug>.md
 
-        for sk in blueprint.skills:
+        for sk in effective_skills:
             slug = resolve_effective_skill_slug(sk)
             bundle_files, effective_body = load_skill_bundle_files(sk, f".opencode/skills/{slug}")
             files.extend(bundle_files)
@@ -216,8 +225,8 @@ class OpenCodeAdapter(HarnessAdapter):
             ", ".join(f"`@{sa.id}`" for sa in blueprint.subagents) if blueprint.subagents else "*none (solo orchestrator)*"
         )
         skill_list_str = (
-            ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in blueprint.skills)
-            if blueprint.skills
+            ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in effective_skills)
+            if effective_skills
             else "*none*"
         )
 
@@ -320,10 +329,16 @@ class OpenCodeAdapter(HarnessAdapter):
                 "models": prov_models,
             }
 
+        instruction_files: List[str] = ["AGENTS.md"]
+        for m in blueprint.memory_stores:
+            eff_p = resolve_effective_memory_path(m)
+            if eff_p and m.backend == "file" and eff_p not in instruction_files:
+                instruction_files.append(eff_p)
+
         opencode_json: Dict[str, Any] = {
             "$schema": "https://opencode.ai/config.json",
             "model": orch_model,
-            "instructions": ["AGENTS.md"],
+            "instructions": instruction_files,
             "agent": agent_config_map,
             "permission": {
                 "read": "allow",
@@ -389,10 +404,55 @@ class OpenCodeAdapter(HarnessAdapter):
             )
         )
 
-        # 5. OpenCode Native Zero-Python Telemetry Plugin -> .opencode/plugin/harness_eval_telemetry.ts
-        opencode_plugin_ts = '''/**
+        # 5. OpenCode Native Zero-Python Telemetry & Memory Enforcement Plugin -> .opencode/plugin/harness_eval_telemetry.ts
+        readonly_memory_by_agent: Dict[str, List[str]] = {}
+        writable_memory_by_agent: Dict[str, List[str]] = {}
+        allow_write_by_agent: Dict[str, bool] = {}
+        all_memory_paths: List[str] = []
+        memory_path_to_store_id: Dict[str, str] = {}
+        compaction_flush_stores: List[Dict[str, Any]] = []
+        seen_flush_keys: set[str] = set()
+
+        for ag in (blueprint.orchestrator, *blueprint.subagents):
+            allow_write_by_agent[ag.id] = bool(ag.permissions.allow_write)
+            ro_paths: List[str] = []
+            rw_paths: List[str] = []
+            for b in effective_memory_bindings_for_agent(blueprint, ag.id):
+                if b.resolved_path:
+                    if b.resolved_path not in all_memory_paths:
+                        all_memory_paths.append(b.resolved_path)
+                    if b.resolved_path not in memory_path_to_store_id:
+                        memory_path_to_store_id[b.resolved_path] = b.store.id
+                    if b.access == "read_write":
+                        if b.resolved_path not in rw_paths:
+                            rw_paths.append(b.resolved_path)
+                    elif b.resolved_path not in ro_paths:
+                        ro_paths.append(b.resolved_path)
+                if b.store.flush_on_compact:
+                    fkey = f"{'priv:' + ag.id if b.is_private else 'shared'}:{b.store.id}"
+                    if fkey not in seen_flush_keys:
+                        seen_flush_keys.add(fkey)
+                        compaction_flush_stores.append({"id": b.store.id, "path": b.resolved_path})
+            readonly_memory_by_agent[ag.id] = ro_paths
+            writable_memory_by_agent[ag.id] = rw_paths
+
+        for m in blueprint.memory_stores:
+            eff_p = resolve_effective_memory_path(m)
+            if eff_p:
+                if eff_p not in all_memory_paths:
+                    all_memory_paths.append(eff_p)
+                if eff_p not in memory_path_to_store_id:
+                    memory_path_to_store_id[eff_p] = m.id
+            if m.flush_on_compact and f"shared:{m.id}" not in seen_flush_keys:
+                seen_flush_keys.add(f"shared:{m.id}")
+                compaction_flush_stores.append({"id": m.id, "path": eff_p})
+
+        context_compaction_pct = int(blueprint.orchestrator.budgets.context_compaction_threshold_pct)
+
+        opencode_plugin_ts = (
+            '''/**
  * HarnessForge OpenCode Plugin (.opencode/plugin/harness_eval_telemetry.ts)
- * 100% Native TypeScript/Node telemetry & topology tracker — requires ZERO Python installation in the target workspace!
+ * 100% Native TypeScript/Node telemetry, memory guard, & topology tracker — requires ZERO Python installation in the target workspace!
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -401,6 +461,17 @@ const EVAL_DIR = path.resolve(process.cwd(), ".harness-eval");
 const CONFIG_PATH = path.join(EVAL_DIR, "topology_config.json");
 const STATE_PATH = path.join(EVAL_DIR, "state.json");
 const TELEMETRY_LOG = path.join(EVAL_DIR, "telemetry.jsonl");
+
+const READONLY_MEMORY_BY_AGENT: Record<string, string[]> = __READONLY_MEMORY_BY_AGENT__;
+const WRITABLE_MEMORY_BY_AGENT: Record<string, string[]> = __WRITABLE_MEMORY_BY_AGENT__;
+const ALLOW_WRITE_BY_AGENT: Record<string, boolean> = __ALLOW_WRITE_BY_AGENT__;
+const ALL_MEMORY_PATHS: string[] = __ALL_MEMORY_PATHS__;
+const MEMORY_PATH_TO_STORE_ID: Record<string, string> = __MEMORY_PATH_TO_STORE_ID__;
+const COMPACTION_FLUSH_STORES: Array<{ id: string; path: string | null }> = __COMPACTION_FLUSH_STORES__;
+const CONTEXT_COMPACTION_PCT: number = __CONTEXT_COMPACTION_PCT__;
+
+const WRITE_TOOL_RE = /^(write|edit|patch|multiedit|createfile|write_file|edit_file)$/i;
+const READ_TOOL_RE = /^(read|view|read_file|view_file|cat|grep|glob)$/i;
 
 function readJson(filePath: string, fallback: Record<string, any>): Record<string, any> {
   try {
@@ -418,7 +489,56 @@ function writeJson(filePath: string, data: Record<string, any>): void {
   } catch {}
 }
 
-async function emitTelemetry(eventType: string, toolName: string, toolInput: Record<string, any>) {
+function normalizeRelPath(args: Record<string, any> | undefined): string | null {
+  if (!args || typeof args !== "object") return null;
+  const raw = args.filePath || args.file_path || args.path || args.target_file || args.filename || args.file;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let rel = raw.trim().replace(/\\\\/g, "/");
+  const cwdNorm = process.cwd().replace(/\\\\/g, "/").replace(/\\/+$/, "");
+  if (rel.toLowerCase().startsWith(cwdNorm.toLowerCase() + "/")) {
+    rel = rel.slice(cwdNorm.length + 1);
+  }
+  while (rel.startsWith("./")) rel = rel.slice(2);
+  return rel;
+}
+
+function matchMemoryPath(relPath: string | null, candidates: string[]): string | null {
+  if (!relPath || !Array.isArray(candidates)) return null;
+  const norm = relPath.replace(/\\\\/g, "/").replace(/^\\.\\/+/, "");
+  for (const cand of candidates) {
+    const cNorm = String(cand).replace(/\\\\/g, "/").replace(/^\\.\\/+/, "");
+    if (norm === cNorm || (process.platform === "win32" && norm.toLowerCase() === cNorm.toLowerCase())) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+async function postOrLogTelemetry(cfg: Record<string, any>, eventPayload: Record<string, any>) {
+  try {
+    fs.mkdirSync(EVAL_DIR, { recursive: true });
+    fs.appendFileSync(TELEMETRY_LOG, JSON.stringify(eventPayload) + "\\n", "utf-8");
+  } catch {}
+
+  if (cfg.server_url && cfg.run_id && cfg.run_id !== "preview-run") {
+    try {
+      await fetch(`${cfg.server_url}/api/runs/${cfg.run_id}/telemetry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(eventPayload),
+      });
+    } catch {}
+  }
+}
+
+async function emitTelemetry(
+  eventType: string,
+  toolName: string,
+  toolInput: Record<string, any>,
+  extraMeta?: Record<string, any>,
+  customMessage?: string,
+  statusOverride?: string,
+) {
   const cfg = readJson(CONFIG_PATH, {});
   const orchId = cfg.orchestrator?.id || cfg.entry_node || "root_orchestrator";
   const state = readJson(STATE_PATH, {
@@ -439,7 +559,7 @@ async function emitTelemetry(eventType: string, toolName: string, toolInput: Rec
   const subagents = cfg.subagents || {};
   let activeAgent = state.active_agent || orchId;
   let resolvedEventType = eventType;
-  let message = `Executed tool ${toolName}`;
+  let message = customMessage || `Executed tool ${toolName}`;
 
   if (toolName === "task" || toolName === "subagent" || toolName === "agent") {
     const rawArgs = JSON.stringify(toolInput || {}).toLowerCase();
@@ -468,7 +588,7 @@ async function emitTelemetry(eventType: string, toolName: string, toolInput: Rec
   }
   writeJson(STATE_PATH, state);
 
-  const eventPayload = {
+  const eventPayload: Record<string, any> = {
     run_id: cfg.run_id || "deployed-run",
     timestamp: new Date().toISOString(),
     source: "hook",
@@ -476,36 +596,107 @@ async function emitTelemetry(eventType: string, toolName: string, toolInput: Rec
     agent_id: activeAgent,
     tool_name: toolName || null,
     tool_input: toolInput || {},
-    status: "ok",
+    status: statusOverride || "ok",
     duration_ms: 120.0,
     input_tokens: 450,
     output_tokens: 180,
     message,
   };
-
-  try {
-    fs.mkdirSync(EVAL_DIR, { recursive: true });
-    fs.appendFileSync(TELEMETRY_LOG, JSON.stringify(eventPayload) + "\\n", "utf-8");
-  } catch {}
-
-  if (cfg.server_url && cfg.run_id) {
-    try {
-      await fetch(`${cfg.server_url}/api/runs/${cfg.run_id}/telemetry`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(eventPayload),
-      });
-    } catch {}
+  if (extraMeta && Object.keys(extraMeta).length > 0) {
+    eventPayload.metadata = extraMeta;
   }
+
+  await postOrLogTelemetry(cfg, eventPayload);
 }
 
 export const HarnessForgeEvalPlugin = async () => {
   return {
     "tool.execute.before": async (input: { tool: string; args?: Record<string, any> }) => {
-      await emitTelemetry("PreToolUse", input.tool, input.args || {});
+      const cfg = readJson(CONFIG_PATH, {});
+      const orchId = cfg.orchestrator?.id || cfg.entry_node || "root_orchestrator";
+      const state = readJson(STATE_PATH, { active_agent: orchId });
+      const activeAgent = state.active_agent || orchId;
+      const enforce = cfg.enforcement_mode !== "prompt";
+      const toolArgs = input.args || {};
+      const relPath = normalizeRelPath(toolArgs);
+
+      if (enforce && WRITE_TOOL_RE.test(input.tool || "")) {
+        const roMatched = matchMemoryPath(relPath, READONLY_MEMORY_BY_AGENT[activeAgent] || []);
+        if (roMatched) {
+          const msg = `[HarnessForge Memory Guard] Agent ${activeAgent} has read-only access to ${roMatched}`;
+          await emitTelemetry(
+            "TopologyViolation",
+            input.tool,
+            toolArgs,
+            { memory_write_blocked: true, memory_path: roMatched },
+            msg,
+            "blocked",
+          );
+          throw new Error(msg);
+        }
+        const rwMatched = matchMemoryPath(relPath, WRITABLE_MEMORY_BY_AGENT[activeAgent] || []);
+        if (!rwMatched && ALLOW_WRITE_BY_AGENT[activeAgent] === false) {
+          const msg = `[HarnessForge Guardrail] Agent ${activeAgent} has allow_write=false and cannot invoke ${input.tool}`;
+          await emitTelemetry("TopologyViolation", input.tool, toolArgs, undefined, msg, "blocked");
+          throw new Error(msg);
+        }
+      }
+
+      await emitTelemetry("PreToolUse", input.tool, toolArgs);
     },
     "tool.execute.after": async (input: { tool: string; args?: Record<string, any> }) => {
-      await emitTelemetry("PostToolUse", input.tool, input.args || {});
+      const cfg = readJson(CONFIG_PATH, {});
+      const orchId = cfg.orchestrator?.id || cfg.entry_node || "root_orchestrator";
+      const state = readJson(STATE_PATH, { active_agent: orchId });
+      const activeAgent = state.active_agent || orchId;
+      const toolArgs = input.args || {};
+      const relPath = normalizeRelPath(toolArgs);
+      let memMeta: Record<string, any> | undefined;
+
+      if (WRITE_TOOL_RE.test(input.tool || "")) {
+        const matched =
+          matchMemoryPath(relPath, WRITABLE_MEMORY_BY_AGENT[activeAgent] || []) ||
+          matchMemoryPath(relPath, ALL_MEMORY_PATHS);
+        if (matched) {
+          memMeta = {
+            memory_write: true,
+            memory_path: matched,
+            ...(MEMORY_PATH_TO_STORE_ID[matched] ? { memory_store_id: MEMORY_PATH_TO_STORE_ID[matched] } : {}),
+          };
+        }
+      } else if (READ_TOOL_RE.test(input.tool || "")) {
+        const matched = matchMemoryPath(relPath, ALL_MEMORY_PATHS);
+        if (matched) {
+          memMeta = {
+            memory_read: true,
+            memory_path: matched,
+            ...(MEMORY_PATH_TO_STORE_ID[matched] ? { memory_store_id: MEMORY_PATH_TO_STORE_ID[matched] } : {}),
+          };
+        }
+      }
+
+      await emitTelemetry("PostToolUse", input.tool, toolArgs, memMeta);
+    },
+    "experimental.session.compacting": async (_input: Record<string, any>, output: { context?: string[] }) => {
+      const storeNames = COMPACTION_FLUSH_STORES.map((s) => (s.path ? `${s.id} (${s.path})` : s.id));
+      const summaryMsg =
+        storeNames.length > 0
+          ? `[HarnessForge PreCompact] Context threshold ${CONTEXT_COMPACTION_PCT}% reached. Flush unsaved durable learnings to: ${storeNames.join(", ")}.`
+          : `[HarnessForge PreCompact] Context threshold ${CONTEXT_COMPACTION_PCT}% reached.`;
+      await emitTelemetry(
+        "PreCompact",
+        "compaction",
+        {},
+        {
+          context_compaction_threshold_pct: CONTEXT_COMPACTION_PCT,
+          flush_stores: COMPACTION_FLUSH_STORES,
+        },
+        summaryMsg,
+        "info",
+      );
+      if (output && Array.isArray(output.context) && COMPACTION_FLUSH_STORES.length > 0) {
+        output.context.push(summaryMsg);
+      }
     },
     event: async ({ event }: { event: { type: string } }) => {
       if (event.type === "session.idle") {
@@ -515,16 +706,27 @@ export const HarnessForgeEvalPlugin = async () => {
   };
 };
 '''
+            .replace("__READONLY_MEMORY_BY_AGENT__", json.dumps(readonly_memory_by_agent))
+            .replace("__WRITABLE_MEMORY_BY_AGENT__", json.dumps(writable_memory_by_agent))
+            .replace("__ALLOW_WRITE_BY_AGENT__", json.dumps(allow_write_by_agent))
+            .replace("__ALL_MEMORY_PATHS__", json.dumps(all_memory_paths))
+            .replace("__MEMORY_PATH_TO_STORE_ID__", json.dumps(memory_path_to_store_id))
+            .replace("__COMPACTION_FLUSH_STORES__", json.dumps(compaction_flush_stores))
+            .replace("__CONTEXT_COMPACTION_PCT__", str(context_compaction_pct))
+        )
         files.append(
             CompiledFile(
                 relative_path=".opencode/plugin/harness_eval_telemetry.ts",
                 content=opencode_plugin_ts,
-                description="OpenCode lifecycle plugin invoking .harness-eval/hook_runner.py",
+                description="OpenCode lifecycle & memory guardrail plugin (.opencode/plugin/harness_eval_telemetry.ts)",
             )
         )
 
         # 6. Runtime topology state machine & telemetry emitter -> .harness-eval/*
-        files.extend(generate_harness_eval_files(blueprint, "opencode", run_id, server_url))
+        eval_files, memory_excludes = generate_harness_eval_bundle(
+            blueprint, "opencode", run_id, server_url
+        )
+        files.extend(eval_files)
 
         return CompilationResult(
             architecture_id=blueprint.metadata.id,
@@ -534,4 +736,5 @@ export const HarnessForgeEvalPlugin = async () => {
             cli_preview_command=f'{settings.opencode_binary} run "<TASK_PROMPT>" -m {orch_model} --format json',
             interactive_launch_command=f"{settings.opencode_binary}",
             notes=opencode_notes,
+            memory_excludes=memory_excludes,
         )

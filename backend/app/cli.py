@@ -202,6 +202,10 @@ def cmd_import_dir(
     table.add_row("Hooks", ", ".join(h.id for h in bp.hooks) or "None")
     table.add_row("Independent MCPs", ", ".join(m.id for m in bp.mcp_servers) or "None")
     table.add_row("Embedded MCPs", str(emb_count))
+    priv_mem_count = len(bp.orchestrator.private_memory) + sum(len(sa.private_memory) for sa in bp.subagents)
+    shared_mem_str = ", ".join(m.id for m in bp.memory_stores) or "None"
+    mem_display = f"{shared_mem_str} (+{priv_mem_count} private)" if priv_mem_count else shared_mem_str
+    table.add_row("Memory Stores", mem_display)
     table.add_row("Redacted Secrets", str(len(diag.redacted_secrets)))
     table.add_row("File Path", res.file_path or "(dry-run preview — not written)")
     console.print(table)

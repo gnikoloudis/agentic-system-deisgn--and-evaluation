@@ -16,9 +16,15 @@ import json
 from typing import Any, Dict, List, Optional
 
 from app.compilers.base import HarnessAdapter
-from app.compilers.hook_templates import generate_harness_eval_files
+from app.compilers.hook_templates import generate_harness_eval_bundle
 from app.config import settings
-from app.schemas.blueprint import AgentArchitecture, CompilationResult, CompiledFile, HarnessType
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    CompilationResult,
+    CompiledFile,
+    HarnessType,
+    resolve_effective_memory_path,
+)
 
 
 CLAUDE_TOOL_NAME_MAP: Dict[str, str] = {
@@ -63,13 +69,28 @@ class ClaudeCodeAdapter(HarnessAdapter):
             render_subagent_system_prompt_body,
             resolve_compiled_mcp_registry,
             resolve_effective_skill_slug,
+            resolve_effective_skills_with_memory,
         )
 
         blueprint.normalize_topology_edges()
         registry = resolve_compiled_mcp_registry(blueprint)
+        effective_skills, _ = resolve_effective_skills_with_memory(blueprint)
 
         # 1. CLAUDE.md (Root Orchestrator & Topology Routing Contract)
         claude_md_content = self.render_routing_contract_markdown(blueprint, compiled_registry=registry)
+        claude_import_paths: List[str] = []
+        for m in blueprint.memory_stores:
+            eff_p = resolve_effective_memory_path(m)
+            if eff_p and m.backend == "file" and eff_p not in claude_import_paths:
+                claude_import_paths.append(eff_p)
+        if claude_import_paths:
+            import_lines = "\n".join(f"@{p}" for p in claude_import_paths)
+            claude_md_content = (
+                claude_md_content.rstrip()
+                + "\n\n<!-- HarnessForge Memory Imports -->\n"
+                + import_lines
+                + "\n"
+            )
         files.append(
             CompiledFile(
                 relative_path="CLAUDE.md",
@@ -91,6 +112,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
             sa_prompt_body = render_subagent_system_prompt_body(
                 blueprint, sa, model_id, compiled_registry=registry
             )
+            memory_fm = f"memory: {sa.native_memory_scope}\n" if sa.native_memory_scope else ""
             subagent_md = (
                 "---\n"
                 f"name: {sa.id}\n"
@@ -98,6 +120,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 f"tools: {tools_str}\n"
                 f"model: {model_id}\n"
                 f"max_turns: {sa.max_turns}\n"
+                f"{memory_fm}"
                 "---\n\n"
                 f"# {sa.name} (`{sa.id}`)\n\n"
                 f"{sa_prompt_body}"
@@ -112,7 +135,7 @@ class ClaudeCodeAdapter(HarnessAdapter):
 
         # 3. Skills & Slash Commands -> .claude/skills/<slug>/** (including references/scripts/assets) and .claude/commands/<slug>.md
 
-        for sk in blueprint.skills:
+        for sk in effective_skills:
             slug = resolve_effective_skill_slug(sk)
             bundle_files, effective_body = load_skill_bundle_files(sk, f".claude/skills/{slug}")
             files.extend(bundle_files)
@@ -190,58 +213,95 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 if blocked.strip():
                     _add_unique(deny_rules, f"Bash({blocked.strip()}*)")
 
-        settings_payload = {
+        hooks_payload: Dict[str, Any] = {
+            "PreToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python .harness-eval/hook_runner.py PreToolUse",
+                        }
+                    ],
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python .harness-eval/hook_runner.py PostToolUse",
+                        }
+                    ],
+                }
+            ],
+            "SubagentStop": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python .harness-eval/hook_runner.py SubagentStop",
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python .harness-eval/hook_runner.py Stop",
+                        }
+                    ],
+                }
+            ],
+        }
+        settings_payload: Dict[str, Any] = {
             "permissions": {
                 "allow": allow_rules,
                 "deny": deny_rules,
             },
-            "hooks": {
-                "PreToolUse": [
-                    {
-                        "matcher": ".*",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": "python .harness-eval/hook_runner.py PreToolUse",
-                            }
-                        ],
-                    }
-                ],
-                "PostToolUse": [
-                    {
-                        "matcher": ".*",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": "python .harness-eval/hook_runner.py PostToolUse",
-                            }
-                        ],
-                    }
-                ],
-                "SubagentStop": [
-                    {
-                        "matcher": ".*",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": "python .harness-eval/hook_runner.py SubagentStop",
-                            }
-                        ],
-                    }
-                ],
-                "Stop": [
-                    {
-                        "matcher": ".*",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": "python .harness-eval/hook_runner.py Stop",
-                            }
-                        ],
-                    }
-                ],
-            },
+            "hooks": hooks_payload,
         }
+        if blueprint.has_memory_configuration():
+            explicit_auto_vals = [
+                m.auto_memory_enabled
+                for m in blueprint.memory_stores
+                if m.auto_memory_enabled is not None
+            ] + [
+                pm.auto_memory_enabled
+                for ag in all_agents
+                for pm in ag.private_memory
+                if pm.auto_memory_enabled is not None
+            ]
+            settings_payload["autoMemoryEnabled"] = (
+                bool(explicit_auto_vals[0]) if explicit_auto_vals else True
+            )
+            hooks_payload["SessionStart"] = [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python .harness-eval/hook_runner.py SessionStart",
+                        }
+                    ],
+                }
+            ]
+            hooks_payload["PreCompact"] = [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "python .harness-eval/hook_runner.py PreCompact",
+                        }
+                    ],
+                }
+            ]
         files.append(
             CompiledFile(
                 relative_path=".claude/settings.local.json",
@@ -267,7 +327,10 @@ class ClaudeCodeAdapter(HarnessAdapter):
             )
 
         # 6. Runtime topology state machine & telemetry emitter -> .harness-eval/*
-        files.extend(generate_harness_eval_files(blueprint, "claude_code", run_id, server_url))
+        eval_files, memory_excludes = generate_harness_eval_bundle(
+            blueprint, "claude_code", run_id, server_url
+        )
+        files.extend(eval_files)
 
         orch_model = self.resolve_agent_model(blueprint.orchestrator)
         return CompilationResult(
@@ -285,4 +348,5 @@ class ClaudeCodeAdapter(HarnessAdapter):
                 f"Generated {len(blueprint.subagents)} subagent(s) under .claude/agents/",
                 "Injected dual-mode PreToolUse/PostToolUse/SubagentStop/Stop hooks in .claude/settings.local.json",
             ],
+            memory_excludes=memory_excludes,
         )

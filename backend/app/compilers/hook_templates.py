@@ -2,19 +2,56 @@
 
 from __future__ import annotations
 
-from typing import List
+import hashlib
+from typing import Any, Dict, List, Optional, Tuple
 
-from app.schemas.blueprint import AgentArchitecture, CompiledFile, HarnessType
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    CompiledFile,
+    HarnessType,
+    MemoryStoreSpec,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
+)
 from app.utils.unicode import json_dumps_sanitized
 
 
-def generate_harness_eval_files(
+def _build_default_memory_seed(store: MemoryStoreSpec, owner_agent_id: Optional[str] = None) -> str:
+    """Build deterministic initial seed file contents for a file-backed memory store."""
+    if store.seed_content and store.seed_content.strip():
+        return store.seed_content if store.seed_content.endswith("\n") else store.seed_content + "\n"
+    if store.format == "json":
+        payload = {
+            "store_id": store.id,
+            "name": store.name,
+            "kind": store.kind,
+            "lifetime": store.lifetime,
+            "owner": owner_agent_id or "shared",
+            "entries": [],
+        }
+        return json_dumps_sanitized(payload, indent=2) + "\n"
+    scope_label = f"Private to `{owner_agent_id}`" if owner_agent_id else "Shared across authorized agents"
+    purpose = store.description.strip() or "Persistent architectural decisions, conventions, and learnings."
+    return (
+        f"# Memory Store: {store.name} (`{store.id}`)\n\n"
+        f"- **Kind**: `{store.kind}` | **Lifetime**: `{store.lifetime}` | **Scope**: {scope_label}\n"
+        f"- **Purpose**: {purpose}\n\n"
+        "## Entries\n\n"
+    )
+
+
+def _hash_normalized_text(content: str) -> str:
+    norm = content.replace("\r\n", "\n").encode("utf-8", errors="replace")
+    return hashlib.sha256(norm).hexdigest()
+
+
+def generate_harness_eval_bundle(
     blueprint: AgentArchitecture,
     harness: HarnessType,
     run_id: str,
     server_url: str = "http://127.0.0.1:8765",
-) -> List[CompiledFile]:
-    """Generate the injected .harness-eval/ runtime scripts for dual-mode topology enforcement and real-time telemetry."""
+) -> Tuple[List[CompiledFile], List[str]]:
+    """Generate injected .harness-eval/ scripts, memory seed files, and non-eval gitignore memory excludes."""
 
     subagent_map = {
         sa.id: {
@@ -27,6 +64,83 @@ def generate_harness_eval_files(
         for sa in blueprint.subagents
     }
 
+    memory_seed_files: List[CompiledFile] = []
+    memory_seed_hashes: Dict[str, str] = {}
+    memory_excludes: List[str] = []
+    seen_seed_paths: set[str] = set()
+    memory_path_to_id: Dict[str, str] = {}
+    all_memory_paths: List[str] = []
+
+    def _register_file_store(store: MemoryStoreSpec, owner_agent_id: Optional[str]) -> Optional[str]:
+        eff_path = resolve_effective_memory_path(store, owner_agent_id=owner_agent_id)
+        if not eff_path:
+            return None
+        if eff_path not in memory_path_to_id:
+            memory_path_to_id[eff_path] = store.id
+        if eff_path not in all_memory_paths:
+            all_memory_paths.append(eff_path)
+        if not store.track_in_git and not eff_path.startswith(".harness-eval/") and eff_path not in memory_excludes:
+            memory_excludes.append(eff_path)
+        if store.backend == "file" and eff_path not in seen_seed_paths:
+            seen_seed_paths.add(eff_path)
+            seed_content = _build_default_memory_seed(store, owner_agent_id=owner_agent_id)
+            memory_seed_hashes[eff_path] = _hash_normalized_text(seed_content)
+            scope_note = f"private to `{owner_agent_id}`" if owner_agent_id else "shared"
+            memory_seed_files.append(
+                CompiledFile(
+                    relative_path=eff_path,
+                    content=seed_content,
+                    description=f"Seed {scope_note} memory store `{store.id}` ({store.kind}, {store.lifetime})",
+                    preserve_if_exists=(store.lifetime == "persistent"),
+                )
+            )
+        return eff_path
+
+    shared_store_paths: Dict[str, str] = {}
+    for store in blueprint.memory_stores:
+        reg_path = _register_file_store(store, None)
+        if reg_path:
+            shared_store_paths[store.id] = reg_path
+
+    all_agents = [blueprint.orchestrator, *blueprint.subagents]
+    for ag in all_agents:
+        for pm in ag.private_memory:
+            _register_file_store(pm, ag.id)
+
+    agent_memories: Dict[str, Dict[str, Any]] = {}
+    for ag in all_agents:
+        bindings = effective_memory_bindings_for_agent(blueprint, ag.id)
+        readable_paths: List[str] = []
+        writable_paths: List[str] = []
+        readonly_paths: List[str] = []
+        mcp_memory_stores: List[Dict[str, str]] = []
+        for b in bindings:
+            if b.resolved_path:
+                if b.resolved_path not in readable_paths:
+                    readable_paths.append(b.resolved_path)
+                if b.access == "read_write":
+                    if b.resolved_path not in writable_paths:
+                        writable_paths.append(b.resolved_path)
+                elif b.resolved_path not in readonly_paths:
+                    readonly_paths.append(b.resolved_path)
+            if b.store.backend == "mcp" and b.store.mcp_server_id:
+                mcp_memory_stores.append(
+                    {
+                        "store_id": b.store.id,
+                        "mcp_server_id": b.store.mcp_server_id,
+                        "access": b.access,
+                    }
+                )
+        agent_memories[ag.id] = {
+            "native_memory_scope": ag.native_memory_scope,
+            "memory_access": [b.model_dump(mode="json") for b in ag.memory_access],
+            "private_memory": [pm.model_dump(mode="json") for pm in ag.private_memory],
+            "readable_paths": readable_paths,
+            "writable_paths": writable_paths,
+            "readonly_paths": readonly_paths,
+            "mcp_memory_stores": mcp_memory_stores,
+        }
+
     pattern_cfg_dict = blueprint.topology.pattern_config.model_dump(mode="json")
     topology_config = {
         "run_id": run_id,
@@ -37,6 +151,8 @@ def generate_harness_eval_files(
         "pattern_config": pattern_cfg_dict,
         "enforcement_mode": blueprint.topology.enforcement_mode,
         "entry_node": blueprint.topology.entry_node,
+        "context_compaction_threshold_pct": blueprint.orchestrator.budgets.context_compaction_threshold_pct,
+        "auto_generate_memory_skills": blueprint.auto_generate_memory_skills,
         "orchestrator": {
             "id": blueprint.orchestrator.id,
             "allow_write": blueprint.orchestrator.permissions.allow_write,
@@ -47,6 +163,13 @@ def generate_harness_eval_files(
         "subagents": subagent_map,
         "edges": [e.model_dump() for e in blueprint.workflow_handoff_edges()],
         "hooks": [h.model_dump() for h in blueprint.hooks],
+        "memory_stores": [m.model_dump(mode="json") for m in blueprint.memory_stores],
+        "memory_store_paths": shared_store_paths,
+        "memory_path_to_id": memory_path_to_id,
+        "all_memory_paths": all_memory_paths,
+        "agent_memories": agent_memories,
+        "memory_seed_hashes": memory_seed_hashes,
+        "memory_excludes": memory_excludes,
     }
 
     initial_state = {
@@ -91,8 +214,10 @@ STATE_PATH = ROOT_EVAL_DIR / "state.json" if ROOT_EVAL_DIR.exists() else EVAL_DI
 TELEMETRY_LOG = ROOT_EVAL_DIR / "telemetry.jsonl" if ROOT_EVAL_DIR.exists() else EVAL_DIR / "telemetry.jsonl"
 
 WRITE_TOOL_PATTERNS = re.compile(r"^(Write|Edit|MultiEdit|CreateFile|write_file|edit_file|patch)$", re.IGNORECASE)
+READ_TOOL_PATTERNS = re.compile(r"^(Read|read_file|view_file|cat|grep|glob|Grep|Glob)$", re.IGNORECASE)
 SHELL_TOOL_PATTERNS = re.compile(r"^(Bash|run_command|shell|terminal|exec)$", re.IGNORECASE)
 SUBAGENT_TOOL_PATTERNS = re.compile(r"^(Task|Agent|invoke_subagent|subagent|dispatch_agent)$", re.IGNORECASE)
+MCP_WRITE_TOOL_HINTS = ("save", "write", "add", "create", "upsert", "update", "delete", "remove", "store", "remember", "append", "set")
 _SURROGATE_RE = re.compile(r"[\\ud800-\\udfff]")
 
 
@@ -226,6 +351,78 @@ def print_hook_stdout(is_antigravity: bool, hook_event: str, decision: str = "al
         sys.stdout.flush()
 
 
+def _extract_target_path(tool_input: dict, workspace_root: Path) -> str | None:
+    """Extract normalized workspace-relative POSIX path from common file tool argument keys."""
+    if not isinstance(tool_input, dict):
+        return None
+    raw_path = None
+    for key in ("file_path", "path", "target_file", "TargetFile", "filename", "file", "memory_path"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_path = val.strip()
+            break
+    if not raw_path:
+        return None
+    posix_raw = raw_path.replace("\\\\", "/")
+    try:
+        cand = Path(raw_path)
+        if cand.is_absolute():
+            rel = cand.resolve().relative_to(workspace_root.resolve())
+            posix_raw = rel.as_posix()
+    except Exception:
+        ws_norm = str(workspace_root.resolve()).replace("\\\\", "/").rstrip("/")
+        if posix_raw.lower().startswith(ws_norm.lower() + "/"):
+            posix_raw = posix_raw[len(ws_norm) + 1 :]
+    while posix_raw.startswith("./"):
+        posix_raw = posix_raw[2:]
+    return posix_raw
+
+
+def _path_matches_memory(rel_path: str | None, candidate_paths: list[str]) -> str | None:
+    """Match a workspace-relative path against a list of memory paths, returning canonical path."""
+    if not rel_path or not candidate_paths:
+        return None
+    norm = re.sub(r"^(?:\\./)+", "", rel_path.replace("\\\\", "/"))
+    for cand in candidate_paths:
+        c_norm = re.sub(r"^(?:\\./)+", "", str(cand).replace("\\\\", "/"))
+        if norm == c_norm:
+            return cand
+        if os.name == "nt" and norm.lower() == c_norm.lower():
+            return cand
+    return None
+
+
+def _detect_memory_mcp(tool_name: str, agent_mem: dict, shared_stores: list | None = None) -> dict | None:
+    """Detect whether an MCP tool invocation targets a configured MCP-backed memory store."""
+    t_lower = (tool_name or "").lower()
+    if not t_lower.startswith("mcp__"):
+        return None
+    for item in agent_mem.get("mcp_memory_stores", []) or []:
+        srv = str(item.get("mcp_server_id") or "").lower()
+        if srv and t_lower.startswith(f"mcp__{srv}__"):
+            action = t_lower[len(f"mcp__{srv}__") :]
+            is_write = any(h in action for h in MCP_WRITE_TOOL_HINTS)
+            return {
+                "store_id": item.get("store_id"),
+                "mcp_server_id": item.get("mcp_server_id"),
+                "access": item.get("access", "read_write"),
+                "is_write": is_write,
+            }
+    for store in shared_stores or []:
+        if store.get("backend") == "mcp" and store.get("mcp_server_id"):
+            srv = str(store.get("mcp_server_id") or "").lower()
+            if srv and t_lower.startswith(f"mcp__{srv}__"):
+                action = t_lower[len(f"mcp__{srv}__") :]
+                is_write = any(h in action for h in MCP_WRITE_TOOL_HINTS)
+                return {
+                    "store_id": store.get("id"),
+                    "mcp_server_id": store.get("mcp_server_id"),
+                    "access": "read_write",
+                    "is_write": is_write,
+                }
+    return None
+
+
 def _block_violation(
     config: dict,
     state: dict,
@@ -237,6 +434,7 @@ def _block_violation(
     elapsed_ms: float,
     msg: str,
     tool_output: str | None = None,
+    extra_fields: dict | None = None,
 ) -> int:
     state["violations_blocked"] = state.get("violations_blocked", 0) + 1
     save_json(STATE_PATH, state)
@@ -254,6 +452,8 @@ def _block_violation(
     }
     if tool_output is not None:
         ev["tool_output"] = tool_output
+    if isinstance(extra_fields, dict):
+        ev.update(extra_fields)
     emit_telemetry(config, ev)
     if is_antigravity:
         print_hook_stdout(True, hook_event, decision="deny", reason=msg)
@@ -360,6 +560,90 @@ def main() -> int:
     active_agent = state.get("active_agent", orch_id)
     subagents = config.get("subagents", {})
     enforce = config.get("enforcement_mode", "dual") in ("hook", "dual")
+
+    if hook_event == "SessionStart":
+        agent_mem = config.get("agent_memories", {}).get(active_agent, {})
+        mem_paths = agent_mem.get("readable_paths") or config.get("all_memory_paths", []) or []
+        native_scope = agent_mem.get("native_memory_scope")
+        mcp_stores = agent_mem.get("mcp_memory_stores") or []
+        parts = []
+        if mem_paths:
+            parts.append("memory files: " + ", ".join(mem_paths))
+        if native_scope:
+            parts.append(f"native scope: {native_scope}")
+        if mcp_stores:
+            parts.append("MCP memory: " + ", ".join(str(m.get("store_id")) for m in mcp_stores))
+        ctx_msg = (
+            "[HarnessForge SessionStart] Recall existing memory before taking actions ("
+            + "; ".join(parts)
+            + ")."
+            if parts
+            else "Harness session started."
+        )
+        emit_telemetry(
+            config,
+            {
+                "run_id": config.get("run_id", "preview-run"),
+                "timestamp": utc_now(),
+                "source": "hook",
+                "event_type": "SessionStart",
+                "agent_id": active_agent,
+                "status": "ok",
+                "duration_ms": elapsed_ms,
+                "message": ctx_msg,
+                "metadata": {"memory_paths": mem_paths} if mem_paths else {},
+            },
+        )
+        if parts and not is_antigravity:
+            sys.stdout.write(
+                json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx_msg}})
+                + "\\n"
+            )
+            sys.stdout.flush()
+        return 0
+
+    if hook_event == "PreCompact":
+        compaction_pct = int(config.get("context_compaction_threshold_pct") or 80)
+        flush_stores = []
+        flush_store_ids = []
+        for s in config.get("memory_stores", []) or []:
+            if s.get("flush_on_compact"):
+                sid = s.get("id")
+                flush_store_ids.append(sid)
+                spath = config.get("memory_store_paths", {}).get(sid) or s.get("path") or sid
+                flush_stores.append(f"{sid} ({spath})")
+        for ag_id, amem in (config.get("agent_memories", {}) or {}).items():
+            for pm in amem.get("private_memory", []) or []:
+                if pm.get("flush_on_compact"):
+                    pid = f"{ag_id}.{pm.get('id')}"
+                    flush_store_ids.append(pid)
+                    flush_stores.append(pid)
+        flush_list_str = ", ".join(flush_stores) if flush_stores else "authorized writable memory stores"
+        compact_msg = (
+            f"[HarnessForge PreCompact] Context reached {compaction_pct}% compaction threshold. "
+            f"Flush unsaved durable decisions and state to: {flush_list_str}."
+        )
+        emit_telemetry(
+            config,
+            {
+                "run_id": config.get("run_id", "preview-run"),
+                "timestamp": utc_now(),
+                "source": "hook",
+                "event_type": "PreCompact",
+                "agent_id": active_agent,
+                "status": "info",
+                "duration_ms": elapsed_ms,
+                "message": compact_msg,
+                "metadata": {
+                    "context_compaction_threshold_pct": compaction_pct,
+                    "flush_store_ids": flush_store_ids,
+                },
+            },
+        )
+        if not is_antigravity:
+            sys.stdout.write(json.dumps({"systemMessage": compact_msg}) + "\\n")
+            sys.stdout.flush()
+        return 0
 
     # Check if this tool call delegates to a subagent
     delegated_subagent = detect_target_subagent(tool_name, tool_input, subagents)
@@ -535,7 +819,64 @@ def main() -> int:
             if active_agent == orch_id
             else subagents.get(active_agent, {})
         )
-        if WRITE_TOOL_PATTERNS.match(tool_name) and not agent_cfg.get("allow_write", True):
+        workspace_root = ROOT_EVAL_DIR.parent
+        target_rel_path = _extract_target_path(tool_input, workspace_root)
+        agent_mem = config.get("agent_memories", {}).get(active_agent, {})
+        readonly_paths = agent_mem.get("readonly_paths", []) or []
+        writable_paths = agent_mem.get("writable_paths", []) or []
+        matched_ro = _path_matches_memory(target_rel_path, readonly_paths)
+        matched_rw = _path_matches_memory(target_rel_path, writable_paths)
+        is_write_tool = bool(WRITE_TOOL_PATTERNS.match(tool_name))
+        is_authorized_memory_write = False
+
+        # 1. Check read-only memory bindings first (blocks writes even if agent has allow_write=True)
+        if is_write_tool and matched_ro:
+            msg = (
+                f"[HarnessForge Memory Guard] Agent `{active_agent}` has read-only access to "
+                f"`{matched_ro}` and cannot modify it via `{tool_name}`."
+            )
+            return _block_violation(
+                config,
+                state,
+                is_antigravity,
+                "PreToolUse",
+                active_agent,
+                tool_name,
+                tool_input,
+                elapsed_ms,
+                msg,
+                extra_fields={"metadata": {"memory_write_blocked": True, "memory_path": matched_ro}},
+            )
+
+        mcp_mem = _detect_memory_mcp(tool_name, agent_mem)
+        if mcp_mem and mcp_mem.get("is_write") and mcp_mem.get("access") == "read":
+            msg = (
+                f"[HarnessForge Memory Guard] Agent `{active_agent}` has read-only access to "
+                f"MCP memory store `{mcp_mem.get('store_id')}` and cannot invoke `{tool_name}`."
+            )
+            return _block_violation(
+                config,
+                state,
+                is_antigravity,
+                "PreToolUse",
+                active_agent,
+                tool_name,
+                tool_input,
+                elapsed_ms,
+                msg,
+                extra_fields={
+                    "metadata": {
+                        "memory_write_blocked": True,
+                        "memory_store_id": mcp_mem.get("store_id"),
+                    }
+                },
+            )
+
+        # 2. Allow explicit read_write memory paths even when agent allow_write=False on regular code
+        if is_write_tool and matched_rw:
+            is_authorized_memory_write = True
+
+        if is_write_tool and not is_authorized_memory_write and not agent_cfg.get("allow_write", True):
             msg = (
                 f"[HarnessForge Guardrail] Agent `{active_agent}` has `allow_write: false` "
                 f"and cannot invoke `{tool_name}`. Delegate file modifications to an authorized coding subagent."
@@ -567,7 +908,7 @@ def main() -> int:
                 if target_ag in ("*", active_agent):
                     matcher = hook.get("matcher", ".*")
                     if re.search(matcher, tool_name, re.IGNORECASE):
-                        if target_ag == active_agent and not agent_cfg.get("allow_write", True):
+                        if target_ag == active_agent and not agent_cfg.get("allow_write", True) and not is_authorized_memory_write:
                             msg = f"[HarnessForge Hook `{hook.get('id')}`] {hook.get('message')}"
                             if is_antigravity:
                                 print_hook_stdout(True, "PreToolUse", decision="deny", reason=msg)
@@ -764,27 +1105,51 @@ def main() -> int:
             return 0
 
         in_tok, out_tok, cost_usd = (0, 0, 0.0)
+        mem_meta = {}
         if hook_event == "PreToolUse":
             state["tool_calls_count"] = state.get("tool_calls_count", 0) + 1
             save_json(STATE_PATH, state)
             in_tok, out_tok, cost_usd = estimate_tool_tokens(tool_name, tool_input)
-        emit_telemetry(
-            config,
-            {
-                "run_id": config.get("run_id", "preview-run"),
-                "timestamp": utc_now(),
-                "source": "hook",
-                "event_type": hook_event,
-                "agent_id": active_agent,
-                "tool_name": tool_name or "tool",
-                "tool_input": tool_input,
-                "status": "ok",
-                "duration_ms": elapsed_ms if hook_event == "PreToolUse" else 45.0,
-                "input_tokens": in_tok,
-                "output_tokens": out_tok,
-                "cost_usd": cost_usd,
-            },
-        )
+        elif hook_event == "PostToolUse":
+            target_rel_path = _extract_target_path(tool_input, ROOT_EVAL_DIR.parent)
+            all_mem_paths = config.get("all_memory_paths", []) or []
+            path_to_id = config.get("memory_path_to_id", {}) or {}
+            agent_mem = config.get("agent_memories", {}).get(active_agent, {})
+            if WRITE_TOOL_PATTERNS.match(tool_name):
+                matched_path = _path_matches_memory(target_rel_path, agent_mem.get("writable_paths", []) or all_mem_paths) or _path_matches_memory(target_rel_path, all_mem_paths)
+                if matched_path:
+                    mem_meta = {"memory_write": True, "memory_path": matched_path}
+                    if path_to_id.get(matched_path):
+                        mem_meta["memory_store_id"] = path_to_id[matched_path]
+            elif READ_TOOL_PATTERNS.match(tool_name):
+                matched_path = _path_matches_memory(target_rel_path, all_mem_paths)
+                if matched_path:
+                    mem_meta = {"memory_read": True, "memory_path": matched_path}
+                    if path_to_id.get(matched_path):
+                        mem_meta["memory_store_id"] = path_to_id[matched_path]
+            else:
+                mcp_mem = _detect_memory_mcp(tool_name, agent_mem, config.get("memory_stores", []))
+                if mcp_mem:
+                    mem_key = "memory_write" if mcp_mem.get("is_write") else "memory_read"
+                    mem_meta = {mem_key: True, "memory_store_id": mcp_mem.get("store_id")}
+
+        ev_payload = {
+            "run_id": config.get("run_id", "preview-run"),
+            "timestamp": utc_now(),
+            "source": "hook",
+            "event_type": hook_event,
+            "agent_id": active_agent,
+            "tool_name": tool_name or "tool",
+            "tool_input": tool_input,
+            "status": "ok",
+            "duration_ms": elapsed_ms if hook_event == "PreToolUse" else 45.0,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd": cost_usd,
+        }
+        if mem_meta:
+            ev_payload["metadata"] = mem_meta
+        emit_telemetry(config, ev_payload)
         print_hook_stdout(is_antigravity, hook_event, decision="allow")
 
     return 0
@@ -843,4 +1208,21 @@ if __name__ == "__main__":
             )
         )
 
+    files.extend(memory_seed_files)
+    return files, memory_excludes
+
+
+def generate_harness_eval_files(
+    blueprint: AgentArchitecture,
+    harness: HarnessType,
+    run_id: str,
+    server_url: str = "http://127.0.0.1:8765",
+) -> List[CompiledFile]:
+    """Generate the injected .harness-eval/ runtime scripts and seeded memory files."""
+    files, _ = generate_harness_eval_bundle(
+        blueprint,
+        harness,
+        run_id=run_id,
+        server_url=server_url,
+    )
     return files

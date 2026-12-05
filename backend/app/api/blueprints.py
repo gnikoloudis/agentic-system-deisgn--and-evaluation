@@ -62,6 +62,7 @@ class ExportToDirectoryRequest(SanitizedBaseModel):
     target_directory: str
     docs_directory: Optional[str] = None
     task_id: Optional[str] = None
+    preserve_existing_memory: bool = True
 
 
 class CreateFromPatternRequest(SanitizedBaseModel):
@@ -385,7 +386,11 @@ def api_export_to_directory(architecture_id: str, req: ExportToDirectoryRequest)
         else []
     )
 
-    deploy_compiled_files(compilation, target_path)
+    deploy_compiled_files(
+        compilation,
+        target_path,
+        preserve_existing_memory=req.preserve_existing_memory,
+    )
 
     # Create a tracked interactive deployment RunRecord so live hook events from that folder stream to HarnessForge
     deployed_run = RunRecordSchema(
@@ -404,13 +409,18 @@ def api_export_to_directory(architecture_id: str, req: ExportToDirectoryRequest)
     )
     save_run(deployed_run, blueprint_snapshot=bp.model_dump(mode="json"))
 
-    from app.compilers.base import is_tba_architecture, resolve_effective_skill_slug
+    from app.compilers.base import (
+        is_tba_architecture,
+        resolve_effective_skill_slug,
+        resolve_effective_skills_with_memory,
+    )
 
+    effective_skills, _ = resolve_effective_skills_with_memory(bp)
     installed_commands = ["/verify-setup", "/evaluate-project"]
     if is_tba_architecture(bp):
         installed_commands.insert(1, "/generate-tba-pack")
     installed_commands.extend(f"/{cmd.id.lstrip('/')}" for cmd in bp.commands)
-    installed_commands.extend(f"/{resolve_effective_skill_slug(sk)}" for sk in bp.skills)
+    installed_commands.extend(f"/{resolve_effective_skill_slug(sk)}" for sk in effective_skills)
 
     return {
         "exported": True,

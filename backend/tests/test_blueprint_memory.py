@@ -1,0 +1,877 @@
+"""Comprehensive test suite for first-class Blueprint Memory (Pass A)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict
+
+import pytest
+from pydantic import ValidationError
+
+from app.compilers import compile_architecture, deploy_compiled_files
+from app.compilers.base import AUTO_MEMORY_SKILL_MARKER, resolve_effective_skills_with_memory
+from app.db.database import append_telemetry_event, init_db, save_run, utc_now_iso
+from app.db.storage import blueprint_to_yaml, get_blueprint, save_blueprint, save_task, yaml_to_blueprint
+from app.evaluator.advisor import generate_advisor_suggestion
+from app.evaluator.deterministic import run_deterministic_verifiers
+from app.evaluator.judge import _build_judge_prompt
+from app.evaluator.trajectory import analyze_trajectory_and_topology
+from app.importers import preview_import_directory
+from app.mcp.catalog import MCP_PRESETS
+from app.mcp.server import (
+    describe_and_build_system,
+    inspect_blueprint,
+    remove_blueprint_memory,
+    update_blueprint,
+    upsert_blueprint_memory,
+)
+from app.runner.executor import _run_architecture_simulation
+from app.runner.sandbox import create_isolated_sandbox, extract_sandbox_git_diff
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    AgentMemoryBinding,
+    AgentPermissions,
+    BlueprintMetadata,
+    ExecutionBudgets,
+    HookSpec,
+    MCPServerSpec,
+    MemoryStoreSpec,
+    OrchestratorSpec,
+    SubagentSpec,
+    TopologyEdge,
+    TopologySpec,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
+)
+from app.schemas.evaluation import RunRecordSchema, TelemetryEvent
+from app.schemas.task import TaskSpec, VerificationCheck
+
+
+def _build_memory_blueprint() -> AgentArchitecture:
+    return AgentArchitecture(
+        metadata=BlueprintMetadata(
+            id="mem-test-arch",
+            name="Memory Test Architecture",
+            version="1.0.0",
+            description="Test blueprint for memory subsystems",
+        ),
+        orchestrator=OrchestratorSpec(
+            id="root_orchestrator",
+            name="Orchestrator",
+            role="Coordinator",
+            tools=["read", "grep", "subagent"],
+            mcp_servers=["memory-kg"],
+            memory_access=[
+                AgentMemoryBinding(memory_id="project_memory", access="read_write", instructions="Recall and summarize."),
+                AgentMemoryBinding(memory_id="kg_store", access="read_write"),
+            ],
+            native_memory_scope="project",
+            permissions=AgentPermissions(allow_write=False, allow_shell=False),
+            budgets=ExecutionBudgets(max_turns=30, context_compaction_threshold_pct=72),
+        ),
+        subagents=[
+            SubagentSpec(
+                id="coder",
+                name="Coder",
+                role="Implements changes",
+                system_prompt="Write code cleanly.",
+                mcp_servers=["memory-kg"],
+                memory_access=[
+                    AgentMemoryBinding(memory_id="project_memory", access="read_write"),
+                    AgentMemoryBinding(memory_id="kg_store", access="read_write"),
+                ],
+                private_memory=[
+                    MemoryStoreSpec(
+                        id="coder_notes",
+                        backend="file",
+                        kind="procedural",
+                        lifetime="persistent",
+                        format="json",
+                        flush_on_compact=True,
+                    )
+                ],
+                native_memory_scope="project",
+                permissions=AgentPermissions(allow_write=True, allow_shell=True),
+                max_turns=15,
+            ),
+            SubagentSpec(
+                id="verifier",
+                name="Verifier",
+                role="Verifies tests and git diff",
+                system_prompt="Run pytest and check diff.",
+                tools=["read", "grep", "bash"],
+                memory_access=[
+                    AgentMemoryBinding(memory_id="project_memory", access="read"),
+                    AgentMemoryBinding(memory_id="kg_store", access="read"),
+                ],
+                private_memory=[
+                    MemoryStoreSpec(
+                        id="verifier_log",
+                        backend="file",
+                        kind="episodic",
+                        lifetime="session",
+                        format="markdown",
+                    )
+                ],
+                native_memory_scope="local",
+                permissions=AgentPermissions(allow_write=False, allow_shell=True),
+                max_turns=10,
+            ),
+        ],
+        hooks=[
+            HookSpec(
+                id="enforce_orchestrator_delegation",
+                event="PreToolUse",
+                matcher="Write|Edit|MultiEdit",
+                target_agent="root_orchestrator",
+                action="block",
+                message="Orchestrator cannot write regular source code files directly.",
+            )
+        ],
+        mcp_servers=[MCP_PRESETS["memory-kg"]],
+        memory_stores=[
+            MemoryStoreSpec(
+                id="project_memory",
+                name="Shared Project Memory",
+                description="Architectural invariants",
+                backend="file",
+                kind="semantic",
+                lifetime="persistent",
+                format="markdown",
+                track_in_git=False,
+                auto_memory_enabled=True,
+                flush_on_compact=True,
+                flush_on_stop=True,
+            ),
+            MemoryStoreSpec(
+                id="external_notes",
+                name="Untracked Notes",
+                backend="file",
+                kind="working",
+                lifetime="persistent",
+                path="docs/scratch_memory.md",
+                track_in_git=False,
+            ),
+            MemoryStoreSpec(
+                id="tracked_adr",
+                name="Tracked ADR Log",
+                backend="file",
+                kind="semantic",
+                lifetime="persistent",
+                path="docs/ADR_MEMORY.md",
+                track_in_git=True,
+            ),
+            MemoryStoreSpec(
+                id="kg_store",
+                name="KG Memory",
+                backend="mcp",
+                kind="episodic",
+                lifetime="persistent",
+                mcp_server_id="memory-kg",
+            ),
+        ],
+        auto_generate_memory_skills=True,
+        topology=TopologySpec(
+            pattern="generator-verifier-loop",
+            enforcement_mode="dual",
+            entry_node="root_orchestrator",
+            edges=[
+                TopologyEdge(id="e1", source="root_orchestrator", target="coder", order=1, required=True),
+                TopologyEdge(id="e2", source="coder", target="verifier", order=2, required=True),
+            ],
+        ),
+    )
+
+
+def _setup_isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dict[str, Path]:
+    from app import config as cfg
+    from app.db import database as db_mod
+    from app.db import storage as st_mod
+    from app.evaluator import advisor as adv_mod
+    from app.mcp import server as mcp_srv_mod
+    from app.runner import sandbox as sbx_mod
+
+    bp_dir = tmp_path / "blueprints"
+    tsk_dir = tmp_path / "tasks"
+    ws_dir = tmp_path / "workspaces"
+    data_dir = tmp_path / "data"
+    for d in (bp_dir, tsk_dir, ws_dir, data_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "test.db"
+
+    for mod in (cfg, db_mod, st_mod, mcp_srv_mod, sbx_mod, adv_mod):
+        if hasattr(mod, "BLUEPRINTS_DIR"):
+            monkeypatch.setattr(mod, "BLUEPRINTS_DIR", bp_dir)
+        if hasattr(mod, "TASKS_DIR"):
+            monkeypatch.setattr(mod, "TASKS_DIR", tsk_dir)
+        if hasattr(mod, "WORKSPACES_DIR"):
+            monkeypatch.setattr(mod, "WORKSPACES_DIR", ws_dir)
+        if hasattr(mod, "DATA_DIR"):
+            monkeypatch.setattr(mod, "DATA_DIR", data_dir)
+        if hasattr(mod, "DB_PATH"):
+            monkeypatch.setattr(mod, "DB_PATH", db_path)
+    db_mod.init_db()
+    return {"bp_dir": bp_dir, "tsk_dir": tsk_dir, "ws_dir": ws_dir, "data_dir": data_dir}
+
+
+# =============================================================================
+# 1A. Schema, Path Safety & Serialization Tests
+# =============================================================================
+
+
+def test_memory_schema_path_validation_and_dedup():
+    # Reject unsafe paths
+    for bad_path in ["/etc/passwd", "C:\\Windows\\system32\\mem.md", "~/secret.md", "../../escape.md", "sub/../escape.md", "."]:
+        with pytest.raises(ValidationError):
+            MemoryStoreSpec(id="bad", path=bad_path)
+
+    # Reject invalid IDs
+    with pytest.raises(ValidationError):
+        MemoryStoreSpec(id="../bad")
+
+    # Normalize backslashes & empty string -> None
+    s_norm = MemoryStoreSpec(id="ok_store", path=" docs\\mem.md ")
+    assert s_norm.path == "docs/mem.md"
+    assert s_norm.name == "ok_store"
+
+    s_empty = MemoryStoreSpec(id="empty_path", path="   ")
+    assert s_empty.path is None
+    assert resolve_effective_memory_path(s_empty) == ".harness-eval/memory/empty_path.md"
+    assert resolve_effective_memory_path(s_empty, owner_agent_id="coder") == ".harness-eval/memory/coder/empty_path.md"
+
+    # Last-wins binding dedup + first-wins private memory dedup + implicit binding
+    bp = _build_memory_blueprint()
+    sub = SubagentSpec(
+        id="tester",
+        name="Tester",
+        system_prompt="Test.",
+        memory_access=[
+            AgentMemoryBinding(memory_id="project_memory", access="read_write"),
+            AgentMemoryBinding(memory_id="project_memory", access="read", instructions="Read only final"),
+        ],
+        private_memory=[
+            MemoryStoreSpec(id="scratch", description="first", format="json"),
+            MemoryStoreSpec(id="scratch", description="second", format="markdown"),
+        ],
+    )
+    assert len(sub.memory_access) == 1
+    assert sub.memory_access[0].access == "read"
+    assert len(sub.private_memory) == 1
+    assert sub.private_memory[0].description == "first"
+
+    bp.subagents.append(sub)
+    resolved = effective_memory_bindings_for_agent(bp, "tester")
+    by_id = {b.store.id: b for b in resolved}
+    assert by_id["project_memory"].access == "read"
+    assert by_id["project_memory"].is_private is False
+    assert by_id["scratch"].access == "read_write"
+    assert by_id["scratch"].is_private is True
+    assert by_id["scratch"].resolved_path == ".harness-eval/memory/tester/scratch.json"
+
+    # Duplicate shared store IDs rejected
+    with pytest.raises(ValidationError):
+        AgentArchitecture(
+            metadata=BlueprintMetadata(id="dup-mem", name="Dup"),
+            memory_stores=[MemoryStoreSpec(id="dup"), MemoryStoreSpec(id="dup")],
+        )
+
+
+def test_blueprint_yaml_backward_compatibility():
+    plain_bp = AgentArchitecture(
+        metadata=BlueprintMetadata(id="plain-bp", name="Plain BP"),
+        orchestrator=OrchestratorSpec(id="root_orchestrator"),
+        subagents=[SubagentSpec(id="coder", name="Coder", system_prompt="Code.")],
+    )
+    raw_yaml = blueprint_to_yaml(plain_bp)
+    assert "memory_stores:" not in raw_yaml
+    assert "auto_generate_memory_skills:" not in raw_yaml
+    assert "memory_access:" not in raw_yaml
+    assert "private_memory:" not in raw_yaml
+    assert "native_memory_scope:" not in raw_yaml
+
+    comp_claude = compile_architecture(plain_bp, "claude_code")
+    fmap = {f.relative_path: f.content for f in comp_claude.files}
+    assert "## 6c. Memory Architecture" not in fmap["CLAUDE.md"]
+    assert "<!-- HarnessForge Memory Imports -->" not in fmap["CLAUDE.md"]
+    assert "memory:" not in fmap[".claude/agents/coder.md"]
+    settings_json = json.loads(fmap[".claude/settings.local.json"])
+    assert "autoMemoryEnabled" not in settings_json
+    assert "SessionStart" not in settings_json["hooks"]
+    assert "PreCompact" not in settings_json["hooks"]
+
+    comp_agy = compile_architecture(plain_bp, "antigravity")
+    assert not any(f.relative_path.endswith("rules/MEMORY.md") for f in comp_agy.files)
+
+    comp_oc = compile_architecture(plain_bp, "opencode")
+    oc_cfg = json.loads({f.relative_path: f.content for f in comp_oc.files}["opencode.json"])
+    assert oc_cfg["instructions"] == ["AGENTS.md"]
+
+
+# =============================================================================
+# 1B. Auto-Memory Skills, Compilers, Deploy & Sandbox Diff Exclusions
+# =============================================================================
+
+
+def test_auto_memory_skills_least_privilege_and_user_override():
+    bp = _build_memory_blueprint()
+    skills, edges = resolve_effective_skills_with_memory(bp)
+    # Original blueprint is not mutated
+    assert bp.skills == []
+    skill_ids = {s.id for s in skills}
+    assert {"recall", "remember"} <= skill_ids
+    for s in skills:
+        assert AUTO_MEMORY_SKILL_MARKER in s.instructions
+
+    edge_pairs = {(e.source, e.target) for e in edges}
+    assert ("root_orchestrator", "recall") in edge_pairs
+    assert ("root_orchestrator", "remember") in edge_pairs
+    assert ("coder", "recall") in edge_pairs
+    assert ("coder", "remember") in edge_pairs
+    # verifier has private verifier_log (read_write), so let's also verify strict read-only agent without private stores!
+    bp_strict = AgentArchitecture(
+        metadata=BlueprintMetadata(id="strict-ro", name="Strict RO"),
+        orchestrator=OrchestratorSpec(
+            id="root_orchestrator",
+            memory_access=[AgentMemoryBinding(memory_id="shared_mem", access="read_write")],
+        ),
+        subagents=[
+            SubagentSpec(
+                id="reader_only",
+                name="Reader Only",
+                system_prompt="Read only.",
+                memory_access=[AgentMemoryBinding(memory_id="shared_mem", access="read")],
+            )
+        ],
+        memory_stores=[MemoryStoreSpec(id="shared_mem", auto_generate_skills=True)],
+        auto_generate_memory_skills=False,
+    )
+    _, strict_edges = resolve_effective_skills_with_memory(bp_strict)
+    strict_pairs = {(e.source, e.target) for e in strict_edges}
+    assert ("root_orchestrator", "recall") in strict_pairs
+    assert ("root_orchestrator", "remember") in strict_pairs
+    assert ("reader_only", "recall") in strict_pairs
+    assert ("reader_only", "remember") not in strict_pairs
+
+    # User-defined recall skill is never overwritten
+    from app.schemas.blueprint import SkillSpec
+
+    bp_strict.skills.append(SkillSpec(id="recall", name="Custom Recall", description="User custom", instructions="My custom body"))
+    skills_custom, _ = resolve_effective_skills_with_memory(bp_strict)
+    recalls = [s for s in skills_custom if s.id == "recall"]
+    assert len(recalls) == 1
+    assert recalls[0].instructions == "My custom body"
+
+
+def test_compilers_claude_antigravity_opencode_emit_memory_artifacts(tmp_path: Path):
+    bp = _build_memory_blueprint()
+
+    # 1. Claude Code
+    cc_res = compile_architecture(bp, "claude_code")
+    cc_map = {f.relative_path: f.content for f in cc_res.files}
+    assert "Context Compaction Threshold**: `72%`" in cc_map["CLAUDE.md"]
+    assert "## 6c. Memory Architecture" in cc_map["CLAUDE.md"]
+    assert "<!-- HarnessForge Memory Imports -->" in cc_map["CLAUDE.md"]
+    assert "@.harness-eval/memory/project_memory.md" in cc_map["CLAUDE.md"]
+    assert "@docs/scratch_memory.md" in cc_map["CLAUDE.md"]
+    assert "memory: project" in cc_map[".claude/agents/coder.md"]
+    assert "## Memory Access" in cc_map[".claude/agents/coder.md"]
+    assert "memory: local" in cc_map[".claude/agents/verifier.md"]
+    assert ".claude/skills/recall/SKILL.md" in cc_map
+    assert ".claude/skills/remember/SKILL.md" in cc_map
+    cc_settings = json.loads(cc_map[".claude/settings.local.json"])
+    assert cc_settings["autoMemoryEnabled"] is True
+    assert "SessionStart" in cc_settings["hooks"]
+    assert "PreCompact" in cc_settings["hooks"]
+
+    # 2. Antigravity (seed files NOT duplicated inside plugin folder)
+    agy_res = compile_architecture(bp, "antigravity")
+    agy_paths = [f.relative_path for f in agy_res.files]
+    agy_map = {f.relative_path: f.content for f in agy_res.files}
+    assert ".agents/plugins/mem-test-arch/rules/MEMORY.md" in agy_map
+    assert ".agents/plugins/mem-test-arch/skills/recall/SKILL.md" in agy_map
+    assert ".harness-eval/memory/project_memory.md" in agy_map
+    assert ".harness-eval/memory/coder/coder_notes.json" in agy_map
+    assert not any(
+        p.startswith(".agents/plugins/mem-test-arch/.harness-eval/memory/") or p.startswith(".agents/plugins/mem-test-arch/docs/")
+        for p in agy_paths
+    )
+    assert agy_paths.count("docs/scratch_memory.md") == 1
+
+    # 3. OpenCode
+    oc_res = compile_architecture(bp, "opencode")
+    oc_map = {f.relative_path: f.content for f in oc_res.files}
+    oc_cfg = json.loads(oc_map["opencode.json"])
+    assert oc_cfg["instructions"] == [
+        "AGENTS.md",
+        ".harness-eval/memory/project_memory.md",
+        "docs/scratch_memory.md",
+        "docs/ADR_MEMORY.md",
+    ]
+    ts_plugin = oc_map[".opencode/plugin/harness_eval_telemetry.ts"]
+    for ident in (
+        "READONLY_MEMORY_BY_AGENT",
+        "WRITABLE_MEMORY_BY_AGENT",
+        "ALL_MEMORY_PATHS",
+        "COMPACTION_FLUSH_STORES",
+        "CONTEXT_COMPACTION_PCT",
+        "experimental.session.compacting",
+        "session.idle",
+    ):
+        assert ident in ts_plugin
+
+    # 4. deploy_compiled_files preserve_existing_memory behavior
+    ws = tmp_path / "deploy_ws"
+    deploy_compiled_files(cc_res, ws, preserve_existing_memory=True)
+    pm_file = ws / ".harness-eval/memory/project_memory.md"
+    ver_file = ws / ".harness-eval/memory/verifier/verifier_log.md"
+    pm_file.write_text("# User Accumulated Memory\n- Kept across redeploy\n", encoding="utf-8")
+    ver_file.write_text("# Session-only modified\n", encoding="utf-8")
+
+    # Persistent preserved, session overwritten
+    deploy_compiled_files(cc_res, ws, preserve_existing_memory=True)
+    assert "Kept across redeploy" in pm_file.read_text(encoding="utf-8")
+    assert "Session-only modified" not in ver_file.read_text(encoding="utf-8")
+
+    # preserve_existing_memory=False overwrites persistent too
+    deploy_compiled_files(cc_res, ws, preserve_existing_memory=False)
+    assert "Kept across redeploy" not in pm_file.read_text(encoding="utf-8")
+
+
+def test_sandbox_git_diff_excludes_untracked_memory_and_keeps_tracked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _setup_isolated_env(tmp_path, monkeypatch)
+    src_repo = tmp_path / "sample_repo"
+    src_repo.mkdir()
+    (src_repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+
+    bp = _build_memory_blueprint()
+    comp = compile_architecture(bp, "claude_code", run_id="sbx-mem-run")
+    assert "docs/scratch_memory.md" in comp.memory_excludes
+    assert "docs/ADR_MEMORY.md" not in comp.memory_excludes
+    assert ".harness-eval/memory/project_memory.md" not in comp.memory_excludes
+
+    sandbox_dir = create_isolated_sandbox("sbx-mem-run", str(src_repo), comp)
+    assert (sandbox_dir / ".harness-eval/memory/project_memory.md").exists()
+    assert (sandbox_dir / "docs/scratch_memory.md").exists()
+
+    # Mutate task file, untracked memory file, AND tracked ADR memory file
+    (sandbox_dir / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+    (sandbox_dir / "docs/scratch_memory.md").write_text("# modified untracked scratch\n", encoding="utf-8")
+    (sandbox_dir / "docs/ADR_MEMORY.md").write_text("# tracked ADR entry\n", encoding="utf-8")
+
+    diff_text, changed_files = extract_sandbox_git_diff(sandbox_dir)
+    assert "app.py" in changed_files
+    assert "docs/ADR_MEMORY.md" in changed_files
+    assert "docs/scratch_memory.md" not in changed_files
+    assert ".harness-eval/memory/project_memory.md" not in changed_files
+    assert "modified untracked scratch" not in diff_text
+    assert "tracked ADR entry" in diff_text
+
+
+# =============================================================================
+# 1B Runtime Hook Runner Enforcement & Telemetry Tests
+# =============================================================================
+
+
+def test_hook_runner_memory_guardrails_and_telemetry(tmp_path: Path):
+    bp = _build_memory_blueprint()
+    comp = compile_architecture(bp, "claude_code", run_id="hook-mem-run")
+    ws = tmp_path / "hook_ws"
+    deploy_compiled_files(comp, ws, preserve_existing_memory=False)
+    hook_script = ws / ".harness-eval" / "hook_runner.py"
+    state_path = ws / ".harness-eval" / "state.json"
+    telemetry_log = ws / ".harness-eval" / "telemetry.jsonl"
+
+    def _run_hook(event: str, payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(hook_script), event],
+            cwd=str(ws),
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    # 1. SessionStart emits recall context
+    res_start = _run_hook("SessionStart", {})
+    assert res_start.returncode == 0
+    out_start = json.loads(res_start.stdout.strip())
+    assert "Recall" in out_start["hookSpecificOutput"]["additionalContext"]
+
+    # 2. root_orchestrator (allow_write=False + Write|Edit hook) CAN write authorized project_memory.md!
+    res_orch_mem = _run_hook("PreToolUse", {"tool_name": "Write", "tool_input": {"file_path": ".harness-eval/memory/project_memory.md"}})
+    assert res_orch_mem.returncode == 0
+    res_orch_mem_post = _run_hook("PostToolUse", {"tool_name": "Write", "tool_input": {"file_path": ".harness-eval/memory/project_memory.md"}})
+    assert res_orch_mem_post.returncode == 0
+
+    # 3. root_orchestrator is STILL BLOCKED writing regular source code file foo.py!
+    res_orch_foo = _run_hook("PreToolUse", {"tool_name": "Write", "tool_input": {"file_path": "foo.py"}})
+    assert res_orch_foo.returncode == 2
+
+    # 4. verifier has read-only access to project_memory.md -> BLOCKED + metadata.memory_write_blocked=True
+    state_obj = json.loads(state_path.read_text(encoding="utf-8"))
+    state_obj["active_agent"] = "verifier"
+    state_path.write_text(json.dumps(state_obj), encoding="utf-8")
+
+    res_ver_block = _run_hook("PreToolUse", {"tool_name": "Edit", "tool_input": {"file_path": ".harness-eval/memory/project_memory.md"}})
+    assert res_ver_block.returncode == 2
+
+    # verifier CAN read project_memory.md and PostToolUse tags memory_read=True
+    res_ver_read = _run_hook("PostToolUse", {"tool_name": "Read", "tool_input": {"file_path": ".harness-eval/memory/project_memory.md"}})
+    assert res_ver_read.returncode == 0
+
+    # verifier CAN write its private verifier_log even though verifier.permissions.allow_write=False!
+    res_ver_priv = _run_hook("PreToolUse", {"tool_name": "Write", "tool_input": {"file_path": ".harness-eval/memory/verifier/verifier_log.md"}})
+    assert res_ver_priv.returncode == 0
+
+    # MCP memory read-only blocking vs read tagging
+    res_mcp_block = _run_hook("PreToolUse", {"tool_name": "mcp__memory-kg__create_entities", "tool_input": {"entities": []}})
+    assert res_mcp_block.returncode == 2
+    res_mcp_read = _run_hook("PostToolUse", {"tool_name": "mcp__memory-kg__search_nodes", "tool_input": {"query": "auth"}})
+    assert res_mcp_read.returncode == 0
+
+    # 5. PreCompact emits threshold and flush guidance
+    res_compact = _run_hook("PreCompact", {})
+    assert res_compact.returncode == 0
+    assert "72%" in res_compact.stdout
+
+    events = [json.loads(line) for line in telemetry_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    blocked_evs = [e for e in events if e.get("event_type") == "TopologyViolation" and e.get("metadata", {}).get("memory_write_blocked")]
+    assert len(blocked_evs) == 2
+    assert any(e.get("metadata", {}).get("memory_write") for e in events)
+    assert any(e.get("metadata", {}).get("memory_read") and e.get("metadata", {}).get("memory_store_id") == "project_memory" for e in events)
+    assert any(e.get("metadata", {}).get("memory_read") and e.get("metadata", {}).get("memory_store_id") == "kg_store" for e in events)
+    assert any(e.get("event_type") == "PreCompact" and "72%" in (e.get("message") or "") for e in events)
+
+
+# =============================================================================
+# 1C. Catalog, Importer Roundtrip & Heuristics, MCP CRUD Tools
+# =============================================================================
+
+
+def test_mcp_memory_presets_and_roundtrip_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _setup_isolated_env(tmp_path, monkeypatch)
+    for preset_id in ("memory-kg", "memory-sqlite", "memory-mem0"):
+        assert preset_id in MCP_PRESETS
+
+    bp = _build_memory_blueprint()
+
+    # Roundtrip all 3 harnesses (lossless topology_config.json + auto-skill stripping)
+    for harness in ("claude_code", "antigravity", "opencode"):
+        ws = tmp_path / f"rt_{harness}"
+        comp = compile_architecture(bp, harness)
+        deploy_compiled_files(comp, ws, preserve_existing_memory=False)
+        prev = preview_import_directory(str(ws))
+        imp = prev.blueprint
+
+        assert prev.diagnostics.used_topology_config is True
+        assert imp.auto_generate_memory_skills is True
+        assert imp.orchestrator.budgets.context_compaction_threshold_pct == 72
+        assert {m.id for m in imp.memory_stores} == {"project_memory", "external_notes", "tracked_adr", "kg_store"}
+        assert "recall" not in {s.id for s in imp.skills}
+        assert "remember" not in {s.id for s in imp.skills}
+        assert "recall" not in {c.id for c in imp.commands}
+        coder_imp = next(sa for sa in imp.subagents if sa.id == "coder")
+        assert [pm.id for pm in coder_imp.private_memory] == ["coder_notes"]
+        assert coder_imp.native_memory_scope == "project"
+        for mem in imp.memory_stores:
+            assert f"memory:{mem.id}" in imp.visual_layout.nodes
+
+    # Heuristic Claude Code directory import (hand-crafted, NO topology_config.json)
+    hc_claude = tmp_path / "handcrafted_claude"
+    (hc_claude / ".claude" / "agents").mkdir(parents=True)
+    (hc_claude / "CLAUDE.md").write_text("# Custom Repo\nAlways run pytest.\n@MEMORY.md\n", encoding="utf-8")
+    (hc_claude / "MEMORY.md").write_text("# Learned Facts\n- Use UTC.\n", encoding="utf-8")
+    (hc_claude / "CLAUDE.local.md").write_text("# Local overrides\n", encoding="utf-8")
+    (hc_claude / ".claude" / "settings.local.json").write_text(
+        json.dumps({"autoMemoryEnabled": True, "permissions": {"allow": ["Read", "Write"]}}),
+        encoding="utf-8",
+    )
+    (hc_claude / ".claude" / "agents" / "reviewer.md").write_text(
+        "---\nname: reviewer\ndescription: Reviewer\nmemory: user\ntools: Read\n---\n\nReview carefully.\n",
+        encoding="utf-8",
+    )
+    prev_cc = preview_import_directory(str(hc_claude), harness="claude_code")
+    assert prev_cc.diagnostics.used_topology_config is False
+    imp_paths = {m.path for m in prev_cc.blueprint.memory_stores}
+    assert "MEMORY.md" in imp_paths
+    assert "CLAUDE.local.md" in imp_paths
+    rev_sa = next(sa for sa in prev_cc.blueprint.subagents if sa.id == "reviewer")
+    assert rev_sa.native_memory_scope == "user"
+
+    # Heuristic OpenCode instruction memory import
+    hc_oc = tmp_path / "handcrafted_opencode"
+    hc_oc.mkdir(parents=True)
+    (hc_oc / "AGENTS.md").write_text("# OpenCode Project\n", encoding="utf-8")
+    (hc_oc / "opencode.json").write_text(
+        json.dumps({"instructions": ["AGENTS.md", "MEMORY.md", ".opencode/notes.md"]}),
+        encoding="utf-8",
+    )
+    prev_oc = preview_import_directory(str(hc_oc), harness="opencode")
+    oc_paths = {m.path for m in prev_oc.blueprint.memory_stores}
+    assert {"MEMORY.md", ".opencode/notes.md"} <= oc_paths
+
+    # Heuristic MCP memory detection
+    hc_mcp = tmp_path / "handcrafted_mcp"
+    hc_mcp.mkdir(parents=True)
+    (hc_mcp / "CLAUDE.md").write_text("# MCP Repo\n", encoding="utf-8")
+    (hc_mcp / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"memory-kg": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]}}}),
+        encoding="utf-8",
+    )
+    prev_mcp = preview_import_directory(str(hc_mcp), harness="claude_code")
+    assert any(m.backend == "mcp" and m.mcp_server_id == "memory-kg" for m in prev_mcp.blueprint.memory_stores)
+
+
+def test_mcp_memory_tools_upsert_remove_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _setup_isolated_env(tmp_path, monkeypatch)
+
+    # Create base blueprint via describe_and_build_system
+    res_build = json.loads(
+        describe_and_build_system(
+            description="Test coding system",
+            system_id="mcp-mem-sys",
+            system_name="MCP Mem Sys",
+            target_harness="claude_code",
+            topology_pattern="generator-verifier-loop",
+            save=True,
+        )
+    )
+    assert res_build["status"] == "success"
+
+    # Invalid path rejected cleanly by upsert_blueprint_memory
+    res_bad = json.loads(
+        upsert_blueprint_memory(
+            blueprint_id="mcp-mem-sys",
+            memory_id="bad_mem",
+            path="../escape.md",
+        )
+    )
+    assert res_bad["status"] == "error"
+
+    # Valid shared upsert + agent bindings
+    res_up = json.loads(
+        upsert_blueprint_memory(
+            blueprint_id="mcp-mem-sys",
+            memory_id="project_decisions",
+            scope="shared",
+            backend="file",
+            kind="semantic",
+            lifetime="persistent",
+            flush_on_compact=True,
+            auto_generate_memory_skills=True,
+            agent_bindings_json=json.dumps([{"agent_id": "orchestrator", "access": "read_write"}]),
+        )
+    )
+    assert res_up["status"] == "success"
+    assert "project_decisions" in res_up["memory_stores"]
+    assert res_up["auto_generate_memory_skills"] is True
+
+    # Valid private memory upsert
+    res_priv = json.loads(
+        upsert_blueprint_memory(
+            blueprint_id="mcp-mem-sys",
+            memory_id="orch_scratch",
+            scope="private",
+            owner_agent_id="orchestrator",
+            kind="working",
+            lifetime="session",
+            format="json",
+        )
+    )
+    assert res_priv["status"] == "success"
+    assert res_priv["resolved_path"] == ".harness-eval/memory/mcp_mem_sys_orchestrator/orch_scratch.json"
+
+    # Verify visual_layout memory node exists & inspect_blueprint reports memory summary
+    inspected = json.loads(inspect_blueprint("mcp-mem-sys"))
+    assert "memory:project_decisions" in inspected["blueprint"]["visual_layout"]["nodes"]
+    assert "project_decisions" in inspected["memory_stores"]
+
+    # update_blueprint merges memory_stores by id cleanly
+    res_patch = json.loads(
+        update_blueprint(
+            blueprint_id="mcp-mem-sys",
+            patch_spec={"memory_stores": [{"id": "project_decisions", "retention_policy": "Top 50 items"}]},
+        )
+    )
+    assert res_patch["status"] == "success"
+    reloaded = get_blueprint("mcp-mem-sys")[0]
+    assert reloaded.memory_stores[0].retention_policy == "Top 50 items"
+
+    # remove private + remove shared cleanly prunes layout & bindings
+    res_rm_priv = json.loads(remove_blueprint_memory("mcp-mem-sys", "orch_scratch", scope="private", owner_agent_id="orchestrator"))
+    assert res_rm_priv["status"] == "success"
+    res_rm_shared = json.loads(remove_blueprint_memory("mcp-mem-sys", "project_decisions"))
+    assert res_rm_shared["status"] == "success"
+    assert res_rm_shared["memory_stores"] == []
+    reloaded_after = get_blueprint("mcp-mem-sys")[0]
+    assert "memory:project_decisions" not in reloaded_after.visual_layout.nodes
+
+
+# =============================================================================
+# 1D & 1E. Deterministic Verifier, Trajectory, Executor, Judge, Advisor & YAML
+# =============================================================================
+
+
+def test_deterministic_memory_updated_and_judge_and_advisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _setup_isolated_env(tmp_path, monkeypatch)
+    bp = _build_memory_blueprint()
+    comp = compile_architecture(bp, "claude_code", run_id="eval-mem-run")
+    ws = tmp_path / "eval_ws"
+    deploy_compiled_files(comp, ws, preserve_existing_memory=False)
+
+    check = VerificationCheck(
+        id="chk_mem",
+        name="Project memory updated",
+        type="memory_updated",
+        target_path=".harness-eval/memory/project_memory.md",
+        pattern="Learned:",
+    )
+
+    # Unmodified seed fails
+    res_fail, _, all_ok_fail = run_deterministic_verifiers([check], ws, "")
+    assert all_ok_fail is False
+    assert res_fail[0].passed is False
+
+    # Updated seed passes (including Windows CRLF roundtrip tolerance!)
+    mem_p = ws / ".harness-eval/memory/project_memory.md"
+    mem_p.write_text(mem_p.read_text(encoding="utf-8") + "\nLearned: Always validate paths.\n", encoding="utf-8")
+    res_pass, _, all_ok_pass = run_deterministic_verifiers([check], ws, "")
+    assert all_ok_pass is True
+    assert res_pass[0].passed is True
+
+    # Judge prompt mentions Memory Architecture & Usage
+    events = [
+        TelemetryEvent(run_id="r1", timestamp=utc_now_iso(), event_type="PreToolUse", agent_id="coder", tool_name="Read"),
+        TelemetryEvent(run_id="r1", timestamp=utc_now_iso(), event_type="PostToolUse", agent_id="coder", tool_name="Read", metadata={"memory_read": True}),
+        TelemetryEvent(run_id="r1", timestamp=utc_now_iso(), event_type="PostToolUse", agent_id="coder", tool_name="Write", metadata={"memory_write": True}),
+        TelemetryEvent(run_id="r1", timestamp=utc_now_iso(), event_type="TopologyViolation", agent_id="verifier", status="blocked", metadata={"memory_write_blocked": True}),
+    ]
+    traj = analyze_trajectory_and_topology(bp, events)
+    assert traj.memory_reads_count == 1
+    assert traj.memory_writes_count == 1
+    assert traj.memory_blocked_writes_count == 1
+    assert any("Memory guardrail blocked 1 unauthorized write" in w for w in traj.bottleneck_warnings)
+
+    task_obj = TaskSpec(id="t1", name="Test Task", prompt="Fix bug", workspace_source="tasks/sample_repos/bugfix_auth")
+    judge_prompt = _build_judge_prompt(bp, task_obj, res_pass, traj, git_diff="")
+    assert "## Memory Architecture & Usage:" in judge_prompt
+    assert "reads=1, writes=1, blocked_writes=1" in judge_prompt
+
+    # Advisor Diagnosis 5 on memoryless blueprint with redundant_reads >= 3
+    no_mem_bp = AgentArchitecture(
+        metadata=BlueprintMetadata(id="no-mem-adv", name="No Mem Adv", version="1.0.0"),
+        orchestrator=OrchestratorSpec(id="root_orchestrator", permissions=AgentPermissions(allow_write=False)),
+        subagents=[
+            SubagentSpec(id="planner", name="Planner", system_prompt="Plan.", permissions=AgentPermissions(allow_write=False), max_turns=10),
+            SubagentSpec(id="coder", name="Coder", system_prompt="Code.", permissions=AgentPermissions(allow_write=True), max_turns=15),
+        ],
+        topology=TopologySpec(
+            pattern="generator-verifier-loop",
+            edges=[
+                TopologyEdge(id="e1", source="root_orchestrator", target="planner", order=1, required=True),
+                TopologyEdge(id="e2", source="planner", target="coder", order=2, required=True),
+            ],
+        ),
+    )
+    save_blueprint(no_mem_bp)
+    save_task(task_obj)
+    run_rec = RunRecordSchema(
+        id="adv-run-1",
+        architecture_id="no-mem-adv",
+        architecture_name="No Mem Adv",
+        architecture_version="1.0.0",
+        task_id=task_obj.id,
+        task_name=task_obj.name,
+        harness="claude_code",
+        mode="simulated_benchmark",
+        status="completed",
+        sandbox_path=str(ws),
+        cli_command="claude -p test",
+        started_at=utc_now_iso(),
+    )
+    save_run(run_rec, blueprint_snapshot=no_mem_bp.model_dump(mode="json"))
+    for i in range(4):
+        append_telemetry_event(
+            TelemetryEvent(
+                run_id="adv-run-1",
+                timestamp=utc_now_iso(),
+                event_type="PreToolUse",
+                agent_id="planner",
+                tool_name="Read",
+                tool_input={"path": "same_file.py"},
+            )
+        )
+    append_telemetry_event(
+        TelemetryEvent(run_id="adv-run-1", timestamp=utc_now_iso(), event_type="SubagentStart", agent_id="planner", tool_name="Task")
+    )
+    append_telemetry_event(
+        TelemetryEvent(run_id="adv-run-1", timestamp=utc_now_iso(), event_type="SubagentStart", agent_id="coder", tool_name="Task")
+    )
+
+    suggestion = generate_advisor_suggestion("adv-run-1")
+    assert any(d.target_component == "memory_stores" for d in suggestion.diagnoses)
+    prop = suggestion.proposed_blueprint
+    assert any(m.id == "project_memory" for m in prop.memory_stores)
+    assert "memory:project_memory" in prop.visual_layout.nodes
+    assert prop.orchestrator.budgets.context_compaction_threshold_pct == 70
+    planner_p = next(sa for sa in prop.subagents if sa.id == "planner")
+    coder_p = next(sa for sa in prop.subagents if sa.id == "coder")
+    assert planner_p.memory_access[0].access == "read"
+    assert coder_p.memory_access[0].access == "read_write"
+
+
+@pytest.mark.asyncio
+async def test_showcase_memory_augmented_sdlc_blueprint_and_simulation(tmp_path: Path):
+    loaded = get_blueprint("memory-augmented-sdlc")
+    assert loaded is not None
+    bp, raw_yaml, _ = loaded
+    assert bp.metadata.id == "memory-augmented-sdlc"
+    assert {m.id for m in bp.memory_stores} == {"project_memory", "session_notes", "kg_memory"}
+    assert "memory:project_memory" in bp.visual_layout.nodes
+
+    # Re-parse YAML cleanly
+    reparsed = yaml_to_blueprint(raw_yaml)
+    assert reparsed.auto_generate_memory_skills is True
+
+    # Compiles cleanly across all 3 harnesses
+    for h in ("claude_code", "antigravity", "opencode"):
+        res = compile_architecture(bp, h)
+        assert any(f.relative_path == ".harness-eval/memory/project_memory.md" for f in res.files)
+
+    # Simulated execution updates writable memory in sandbox & publishes memory read/write events
+    from app.runner.executor import event_bus
+
+    comp = compile_architecture(bp, "claude_code", run_id="sim-mem-sdlc")
+    ws = tmp_path / "sim_ws"
+    deploy_compiled_files(comp, ws, preserve_existing_memory=False)
+    published = []
+
+    class _MockBus:
+        def publish(self, ev):
+            published.append(ev)
+
+    task_obj = TaskSpec(id="bugfix-auth-token", name="Auth Token Fix", prompt="Fix expiry check.", workspace_source="tasks/sample_repos/bugfix_auth")
+    # Monkeypatch event_bus temporarily in executor module
+    import app.runner.executor as exec_mod
+
+    orig_bus = exec_mod.event_bus
+    exec_mod.event_bus = _MockBus()
+    try:
+        # Provide minimal workspace files so pytest -v in simulation stays self-contained
+        (ws / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        await _run_architecture_simulation("sim-mem-sdlc", bp, task_obj, "claude_code", ws)
+    finally:
+        exec_mod.event_bus = orig_bus
+
+    traj = analyze_trajectory_and_topology(bp, published)
+    assert traj.memory_reads_count >= 1
+    assert traj.memory_writes_count >= 1
+    chk = VerificationCheck(id="c_mem", name="Updated memory", type="memory_updated")
+    ver_res, _, all_ok = run_deterministic_verifiers([chk], ws, "")
+    assert all_ok is True
+    assert ver_res[0].passed is True

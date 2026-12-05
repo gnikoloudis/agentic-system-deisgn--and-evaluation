@@ -42,7 +42,11 @@ def compile_architecture(
     )
 
 
-def deploy_compiled_files(compilation: CompilationResult, workspace_dir: Path) -> None:
+def deploy_compiled_files(
+    compilation: CompilationResult,
+    workspace_dir: Path,
+    preserve_existing_memory: bool = True,
+) -> None:
     """Write all compiled harness files into the target workspace directory with clean sweep of stale dirs."""
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
@@ -80,5 +84,7 @@ def deploy_compiled_files(compilation: CompilationResult, workspace_dir: Path) -
 
     for compiled_file in compilation.files:
         dest = workspace_dir / compiled_file.relative_path
+        if preserve_existing_memory and compiled_file.preserve_if_exists and dest.exists():
+            continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(compiled_file.content, encoding="utf-8")

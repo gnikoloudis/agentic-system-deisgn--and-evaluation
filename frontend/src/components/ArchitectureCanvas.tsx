@@ -22,6 +22,7 @@ import {
   AlertTriangle,
   Bot,
   Cpu,
+  Database,
   Globe,
   Layers,
   ShieldAlert,
@@ -37,8 +38,19 @@ import type {
   HarnessModelsConfig,
   HarnessType,
   MCPServerSpec,
+  MemoryBackend,
+  MemoryKind,
+  MemoryLifetime,
+  NativeMemoryScope,
 } from "../types";
 import { getAgentsConnectedToIndependentMcp } from "../utils/mcpScope";
+import {
+  defaultResolvedMemoryPath,
+  getAgentMemoryBinding,
+  getAgentsBoundToMemory,
+  removeSharedMemoryStore,
+  setAgentMemoryAccess,
+} from "../utils/memoryScope";
 import {
   PATTERN_META,
   deriveNodePatternBadge,
@@ -49,14 +61,27 @@ import { getEffectiveRoleDescription, getRoleForSubagent } from "../utils/roles"
 
 const FIT_VIEW_OPTIONS = { padding: 0.22 } as const;
 
-export type CanvasNodeKind = "orchestrator" | "subagent" | "skill" | "hook" | "mcp";
+export type CanvasNodeKind =
+  | "orchestrator"
+  | "subagent"
+  | "skill"
+  | "hook"
+  | "mcp"
+  | "memory";
 
 export function makeCanvasNodeKey(kind: CanvasNodeKind, id: string): string {
   return `${kind}:${id}`;
 }
 
 export function parseCanvasNodeKey(key: string): { kind: CanvasNodeKind | null; id: string } {
-  const prefixes: CanvasNodeKind[] = ["orchestrator", "subagent", "skill", "hook", "mcp"];
+  const prefixes: CanvasNodeKind[] = [
+    "orchestrator",
+    "subagent",
+    "skill",
+    "hook",
+    "mcp",
+    "memory",
+  ];
   for (const kind of prefixes) {
     const prefix = `${kind}:`;
     if (key.startsWith(prefix)) {
@@ -90,6 +115,13 @@ interface CustomNodeData extends Record<string, unknown> {
   toolsCount?: number;
   connectedAgentsCount?: number;
   mcpBindings?: AgentMcpBindingItem[];
+  privateMemoryCount?: number;
+  nativeMemoryScope?: NativeMemoryScope | null;
+  memoryBackend?: MemoryBackend;
+  memoryKind?: MemoryKind;
+  memoryLifetime?: MemoryLifetime;
+  memoryResolvedPath?: string | null;
+  memoryMcpServerId?: string | null;
   onSelectAgentMcp?: (agentCanvasKey: string, mcpId: string) => void;
   canvasKey?: string;
   isActive?: boolean;
@@ -145,6 +177,13 @@ function areNodeDataEqual(a: CustomNodeData, b: CustomNodeData): boolean {
     Boolean(a.allowNetwork) === Boolean(b.allowNetwork) &&
     (a.toolsCount ?? 0) === (b.toolsCount ?? 0) &&
     (a.connectedAgentsCount ?? 0) === (b.connectedAgentsCount ?? 0) &&
+    (a.privateMemoryCount ?? 0) === (b.privateMemoryCount ?? 0) &&
+    (a.nativeMemoryScope || null) === (b.nativeMemoryScope || null) &&
+    a.memoryBackend === b.memoryBackend &&
+    a.memoryKind === b.memoryKind &&
+    a.memoryLifetime === b.memoryLifetime &&
+    (a.memoryResolvedPath || null) === (b.memoryResolvedPath || null) &&
+    (a.memoryMcpServerId || null) === (b.memoryMcpServerId || null) &&
     a.canvasKey === b.canvasKey &&
     Boolean(a.isActive) === Boolean(b.isActive) &&
     Boolean(a.isSelected) === Boolean(b.isSelected) &&
@@ -164,6 +203,8 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
     hook:
       "border-amber-500/75 bg-gradient-to-br from-amber-950/85 via-slate-900 to-slate-900",
     mcp: "border-purple-500/70 bg-gradient-to-br from-purple-950/85 via-slate-900 to-slate-900",
+    memory:
+      "border-rose-500/75 bg-gradient-to-br from-rose-950/90 via-slate-900 to-slate-900 shadow-lg shadow-rose-500/10",
   };
 
   const typeLabel: Record<CanvasNodeKind, string> = {
@@ -172,6 +213,7 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
     skill: "SKILL / COMMAND",
     hook: "GUARDRAIL HOOK",
     mcp: "INDEPENDENT MCP",
+    memory: "MEMORY STORE",
   };
 
   const IconComponent =
@@ -183,10 +225,13 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
       ? Sparkles
       : data.nodeType === "hook"
       ? ShieldAlert
+      : data.nodeType === "memory"
+      ? Database
       : Wrench;
 
   const mcpBindings = data.mcpBindings || [];
   const hasMcps = mcpBindings.length > 0;
+  const privateMemCount = data.privateMemoryCount ?? 0;
 
   return (
     <div
@@ -209,7 +254,11 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
       />
       <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
         <span className="inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider uppercase px-2 py-0.5 rounded-full bg-slate-800/90 text-slate-200 border border-slate-700">
-          <IconComponent className="w-3 h-3 text-indigo-400" />
+          <IconComponent
+            className={`w-3 h-3 ${
+              data.nodeType === "memory" ? "text-rose-400" : "text-indigo-400"
+            }`}
+          />
           {data.nodeTypeLabelOverride || typeLabel[data.nodeType]}
         </span>
         {data.patternBadge && (
@@ -223,7 +272,65 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
             Embedded ×{mcpBindings.length}
           </span>
         )}
+        {privateMemCount > 0 && (
+          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-950/90 text-rose-200 border border-rose-500/60 shrink-0">
+            <Database className="w-2.5 h-2.5 text-rose-300" />
+            Private Mem ×{privateMemCount}
+          </span>
+        )}
       </div>
+
+      {data.nodeType === "memory" && (
+        <div className="mb-1.5 flex items-center gap-1 flex-wrap">
+          {data.memoryBackend && (
+            <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-rose-950/90 text-rose-200 border border-rose-600/60">
+              {data.memoryBackend}
+            </span>
+          )}
+          {data.memoryKind && (
+            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-200 border border-slate-700">
+              {data.memoryKind}
+            </span>
+          )}
+          {data.memoryLifetime && (
+            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-900 text-slate-400 border border-slate-800">
+              {data.memoryLifetime}
+            </span>
+          )}
+          {typeof data.connectedAgentsCount === "number" && (
+            <span
+              className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
+                data.connectedAgentsCount >= 2
+                  ? "bg-rose-950/80 text-rose-200 border-rose-500/60"
+                  : data.connectedAgentsCount === 1
+                    ? "bg-cyan-950/80 text-cyan-200 border-cyan-700/60"
+                    : "bg-slate-800/90 text-slate-400 border-slate-700"
+              }`}
+            >
+              {data.connectedAgentsCount >= 2
+                ? `Shared · ${data.connectedAgentsCount} agents`
+                : data.connectedAgentsCount === 1
+                  ? "1 agent"
+                  : "Unassigned"}
+            </span>
+          )}
+          {data.memoryResolvedPath && (
+            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-950 text-rose-200/90 border border-rose-900/50 truncate max-w-full">
+              {data.memoryResolvedPath}
+            </span>
+          )}
+          {data.memoryBackend === "mcp" && data.memoryMcpServerId && (
+            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-purple-950/90 text-purple-200 border border-purple-700/60 truncate max-w-full">
+              mcp: {data.memoryMcpServerId}
+            </span>
+          )}
+          {data.memoryBackend === "native" && data.nativeMemoryScope && (
+            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-950 text-rose-200 border border-rose-800/60">
+              scope: {data.nativeMemoryScope}
+            </span>
+          )}
+        </div>
+      )}
 
       {data.nodeType === "mcp" && typeof data.connectedAgentsCount === "number" && (
         <div className="mb-1.5 flex items-center gap-1 flex-wrap">
@@ -320,6 +427,12 @@ function ArchitectureNodeCard({ data }: { data: CustomNodeData }) {
             {typeof data.toolsCount === "number" && data.toolsCount > 0 && (
               <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700/80">
                 {data.toolsCount} tools
+              </span>
+            )}
+            {data.nativeMemoryScope && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-950/80 text-rose-300 border border-rose-700/50">
+                <Database className="w-2.5 h-2.5" />
+                Native: {data.nativeMemoryScope}
               </span>
             )}
           </div>
@@ -524,6 +637,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     const skillIds = new Set(blueprint.skills.map((s) => s.id));
     const hookIds = new Set(blueprint.hooks.map((h) => h.id));
     const mcpIds = new Set((blueprint.mcp_servers || []).map((m) => m.id));
+    const memoryIds = new Set((blueprint.memory_stores || []).map((m) => m.id));
 
     const parsedSelected = selectedNodeId ? parseCanvasNodeKey(selectedNodeId) : null;
     const isNodeSelected = (kind: CanvasNodeKind, id: string): boolean => {
@@ -543,6 +657,11 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     ): { x: number; y: number } => {
       const prefixed = layout[makeCanvasNodeKey(kind, id)];
       if (prefixed) return prefixed;
+      if (kind === "memory") {
+        const collidesWithOther =
+          agentIds.has(id) || skillIds.has(id) || hookIds.has(id) || mcpIds.has(id);
+        return (!collidesWithOther && layout[id]) || defaultPos;
+      }
       if (kind === "mcp" && agentIds.has(id)) {
         const agentPos = agentPositions.get(id);
         if (agentPos) {
@@ -596,6 +715,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         allowShell: blueprint.orchestrator.permissions.allow_shell,
         allowNetwork: blueprint.orchestrator.permissions.allow_network,
         toolsCount: (blueprint.orchestrator.tools || []).length,
+        privateMemoryCount: (blueprint.orchestrator.private_memory || []).length,
+        nativeMemoryScope: blueprint.orchestrator.native_memory_scope ?? null,
         mcpBindings: buildEmbeddedMcpBindings(
           blueprint.orchestrator.embedded_mcp_servers || []
         ),
@@ -632,6 +753,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           allowShell: sa.permissions.allow_shell,
           allowNetwork: sa.permissions.allow_network,
           toolsCount: (sa.tools || []).length,
+          privateMemoryCount: (sa.private_memory || []).length,
+          nativeMemoryScope: sa.native_memory_scope ?? null,
           mcpBindings: buildEmbeddedMcpBindings(sa.embedded_mcp_servers || []),
           onSelectAgentMcp: stableOnSelectAgentMcp,
           canvasKey: saCanvasKey,
@@ -694,6 +817,45 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           connectedAgentsCount,
           isActive: false,
           isSelected: isNodeSelected("mcp", srv.id),
+        },
+      });
+    });
+
+    // 6. Shared Blueprint Memory Stores
+    const memStartY =
+      300 +
+      (blueprint.mcp_servers || []).length * 140 +
+      ((blueprint.mcp_servers || []).length > 0 ? 40 : 0);
+    (blueprint.memory_stores || []).forEach((mem, idx) => {
+      const pos = getNodePosition("memory", mem.id, {
+        x: 680,
+        y: memStartY + idx * 140,
+      });
+      const resolvedPath = defaultResolvedMemoryPath(mem, null);
+      const connectedAgentsCount = getAgentsBoundToMemory(blueprint, mem.id).length;
+      const fallbackSubtitle =
+        mem.backend === "mcp"
+          ? `MCP Graph: ${mem.mcp_server_id || "(unlinked)"}`
+          : mem.backend === "native"
+          ? `Native Scope: ${mem.native_scope || "default"}`
+          : resolvedPath || "File-backed memory store";
+      flowNodes.push({
+        id: makeCanvasNodeKey("memory", mem.id),
+        type: "architectureNode",
+        position: pos,
+        data: {
+          label: mem.name ? `${mem.name} (${mem.id})` : mem.id,
+          nodeType: "memory",
+          subtitle: mem.description || fallbackSubtitle,
+          memoryBackend: mem.backend,
+          memoryKind: mem.kind,
+          memoryLifetime: mem.lifetime,
+          memoryResolvedPath: resolvedPath,
+          memoryMcpServerId: mem.mcp_server_id ?? null,
+          nativeMemoryScope: mem.native_scope ?? null,
+          connectedAgentsCount,
+          isActive: false,
+          isSelected: isNodeSelected("memory", mem.id),
         },
       });
     });
@@ -871,6 +1033,51 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       (sa.mcp_servers || []).forEach((mid) => addMcpEdge(sa.id, mid));
     });
 
+    // Automatically render dashed Rose Agent -> Shared Memory binding edges (never stored in topology.edges)
+    const addMemoryEdgesForAgent = (
+      agentId: string,
+      bindings: typeof blueprint.orchestrator.memory_access,
+      privateList: typeof blueprint.orchestrator.private_memory
+    ) => {
+      const privateIds = new Set((privateList || []).map((pm) => pm.id));
+      for (const b of bindings || []) {
+        if (privateIds.has(b.memory_id) || !memoryIds.has(b.memory_id)) continue;
+        const srcKey = agentCanvasKey(agentId);
+        const tgtKey = makeCanvasNodeKey("memory", b.memory_id);
+        const edgeId = `mem-edge::${agentId}::${b.memory_id}`;
+        if (!flowEdges.some((fe) => fe.id === edgeId)) {
+          flowEdges.push({
+            id: edgeId,
+            source: srcKey,
+            target: tgtKey,
+            label: b.access === "read" ? "R" : "RW",
+            animated: false,
+            style: {
+              stroke: "#f43f5e",
+              strokeWidth: 2,
+              strokeDasharray: "5 4",
+            },
+            labelStyle: { fill: "#fda4af", fontSize: 10, fontWeight: 700 },
+            labelBgStyle: { fill: "#0f172a", fillOpacity: 0.92 },
+            labelBgPadding: [6, 2] as [number, number],
+            labelBgBorderRadius: 6,
+            markerEnd: {
+              type: MarkerType.ArrowClosed,
+              color: "#f43f5e",
+            },
+          });
+        }
+      }
+    };
+    addMemoryEdgesForAgent(
+      blueprint.orchestrator.id,
+      blueprint.orchestrator.memory_access,
+      blueprint.orchestrator.private_memory
+    );
+    blueprint.subagents.forEach((sa) => {
+      addMemoryEdgesForAgent(sa.id, sa.memory_access, sa.private_memory);
+    });
+
     return { flowNodes, flowEdges };
   }, [blueprint, activeAgentId, selectedNodeId, resolveNodeModel, stableOnSelectAgentMcp]);
 
@@ -937,11 +1144,14 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         ...blueprint.skills.map((sk) => sk.id),
         ...blueprint.hooks.map((h) => h.id),
         ...(blueprint.mcp_servers || []).map((m) => m.id),
+        ...(blueprint.memory_stores || []).map((m) => m.id),
       ];
       const hasCollision = allRawIds.filter((x) => x === parsed.id).length > 1;
       const prefixedKey = parsed.kind ? makeCanvasNodeKey(parsed.kind, parsed.id) : parsed.id;
       const layoutKey =
-        parsed.kind && (hasCollision || Boolean(existingLayout[prefixedKey]))
+        parsed.kind === "memory"
+          ? makeCanvasNodeKey("memory", parsed.id)
+          : parsed.kind && (hasCollision || Boolean(existingLayout[prefixedKey]))
           ? prefixedKey
           : parsed.id;
 
@@ -973,6 +1183,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       const skillIds = new Set(blueprint.skills.map((s) => s.id));
       const mcpIds = new Set((blueprint.mcp_servers || []).map((m) => m.id));
       const hookIds = new Set(blueprint.hooks.map((h) => h.id));
+      const memoryIds = new Set((blueprint.memory_stores || []).map((m) => m.id));
 
       const isAgentParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
         p.kind === "orchestrator" ||
@@ -984,6 +1195,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         p.kind === "mcp" || (p.kind === null && mcpIds.has(p.id));
       const isSkillParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
         p.kind === "skill" || (p.kind === null && skillIds.has(p.id));
+      const isMemoryParsed = (p: { kind: CanvasNodeKind | null; id: string }) =>
+        p.kind === "memory" || (p.kind === null && memoryIds.has(p.id));
 
       // 1. Guardrail Hook -> Agent node
       if (isHookParsed(src) && isAgentParsed(tgt)) {
@@ -1027,6 +1240,26 @@ export const ArchitectureCanvas: React.FC<Props> = ({
           }
           return;
         }
+      }
+
+      // 2b. Agent/Subagent <-> Shared Memory Store (never written to topology.edges)
+      if (isMemoryParsed(src) || isMemoryParsed(tgt)) {
+        if (isMemoryParsed(src) && isMemoryParsed(tgt)) return;
+        const memoryParsed = isMemoryParsed(tgt) ? tgt : src;
+        const agentParsed = isMemoryParsed(tgt) ? src : tgt;
+        if (!isAgentParsed(agentParsed)) return;
+        const agentKind =
+          agentParsed.id === blueprint.orchestrator.id ? "orchestrator" : "subagent";
+        onUpdateBlueprint(
+          setAgentMemoryAccess(
+            blueprint,
+            agentKind,
+            agentParsed.id,
+            memoryParsed.id,
+            "read_write"
+          )
+        );
+        return;
       }
 
       // 3. Skill <-> Agent binding (always normalize direction to Agent -> Skill, required: false)
@@ -1141,6 +1374,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       const deletedSkills = new Set<string>();
       const deletedHooks = new Set<string>();
       const deletedMcps = new Set<string>();
+      const deletedMemories = new Set<string>();
       const deletedCanvasKeys = new Set<string>();
 
       for (const node of deletedNodes) {
@@ -1163,11 +1397,15 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         } else if (parsed.kind === "mcp") {
           deletedMcps.add(parsed.id);
           deletedCanvasKeys.add(makeCanvasNodeKey("mcp", parsed.id));
+        } else if (parsed.kind === "memory") {
+          deletedMemories.add(parsed.id);
+          deletedCanvasKeys.add(makeCanvasNodeKey("memory", parsed.id));
         } else {
           deletedSubagents.add(parsed.id);
           deletedSkills.add(parsed.id);
           deletedHooks.add(parsed.id);
           deletedMcps.add(parsed.id);
+          deletedMemories.add(parsed.id);
           deletedCanvasKeys.add(parsed.id);
         }
       }
@@ -1176,29 +1414,37 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         deletedSubagents.size === 0 &&
         deletedSkills.size === 0 &&
         deletedHooks.size === 0 &&
-        deletedMcps.size === 0
+        deletedMcps.size === 0 &&
+        deletedMemories.size === 0
       ) {
         return;
       }
 
-      const remainingSubagents = blueprint.subagents.filter(
+      let workingBp = blueprint;
+      deletedMemories.forEach((memId) => {
+        workingBp = removeSharedMemoryStore(workingBp, memId);
+      });
+
+      const remainingSubagents = workingBp.subagents.filter(
         (s) => !deletedSubagents.has(s.id)
       );
-      const remainingSkills = blueprint.skills.filter((sk) => !deletedSkills.has(sk.id));
-      const remainingHooks = blueprint.hooks.filter((h) => !deletedHooks.has(h.id));
-      const remainingMcps = (blueprint.mcp_servers || []).filter(
+      const remainingSkills = workingBp.skills.filter((sk) => !deletedSkills.has(sk.id));
+      const remainingHooks = workingBp.hooks.filter((h) => !deletedHooks.has(h.id));
+      const remainingMcps = (workingBp.mcp_servers || []).filter(
         (m) => !deletedMcps.has(m.id)
       );
+      const remainingMemories = workingBp.memory_stores || [];
 
       const remainingRawIds = new Set<string>([
-        blueprint.orchestrator.id,
+        workingBp.orchestrator.id,
         ...remainingSubagents.map((s) => s.id),
         ...remainingSkills.map((sk) => sk.id),
         ...remainingHooks.map((h) => h.id),
         ...remainingMcps.map((m) => m.id),
+        ...remainingMemories.map((m) => m.id),
       ]);
 
-      const nextLayoutNodes = { ...(blueprint.visual_layout?.nodes || {}) };
+      const nextLayoutNodes = { ...(workingBp.visual_layout?.nodes || {}) };
       deletedCanvasKeys.forEach((k) => {
         delete nextLayoutNodes[k];
       });
@@ -1207,6 +1453,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         ...deletedSkills,
         ...deletedHooks,
         ...deletedMcps,
+        ...deletedMemories,
       ]).forEach((rawId) => {
         if (!remainingRawIds.has(rawId)) {
           delete nextLayoutNodes[rawId];
@@ -1219,10 +1466,10 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       ]);
 
       onUpdateBlueprint({
-        ...blueprint,
+        ...workingBp,
         orchestrator: {
-          ...blueprint.orchestrator,
-          mcp_servers: (blueprint.orchestrator.mcp_servers || []).filter(
+          ...workingBp.orchestrator,
+          mcp_servers: (workingBp.orchestrator.mcp_servers || []).filter(
             (m) => !deletedMcps.has(m)
           ),
         },
@@ -1234,13 +1481,13 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         hooks: remainingHooks.map((h) =>
           deletedSubagents.has(h.target_agent) ? { ...h, target_agent: "*" } : h
         ),
-        commands: (blueprint.commands || []).map((c) =>
+        commands: (workingBp.commands || []).map((c) =>
           c.agent && deletedSubagents.has(c.agent) ? { ...c, agent: null } : c
         ),
         mcp_servers: remainingMcps,
         topology: {
-          ...blueprint.topology,
-          edges: blueprint.topology.edges.filter(
+          ...workingBp.topology,
+          edges: workingBp.topology.edges.filter(
             (e) =>
               !deletedAgentOrSkill.has(e.source) && !deletedAgentOrSkill.has(e.target)
           ),
@@ -1252,14 +1499,39 @@ export const ArchitectureCanvas: React.FC<Props> = ({
     [blueprint, onUpdateBlueprint, onSelectNode]
   );
 
+  const onEdgeClick = useCallback(
+    (_: unknown, edge: Edge) => {
+      if (!edge.id.startsWith("mem-edge::")) return;
+      const src = parseCanvasNodeKey(edge.source);
+      const tgt = parseCanvasNodeKey(edge.target);
+      const agentId = src.kind === "memory" ? tgt.id : src.id;
+      const memoryId = src.kind === "memory" ? src.id : tgt.id;
+      const agentKind =
+        agentId === blueprint.orchestrator.id ? "orchestrator" : "subagent";
+      const current = getAgentMemoryBinding(blueprint, agentKind, agentId, memoryId);
+      const nextAccess = current?.access === "read" ? "read_write" : "read";
+      onUpdateBlueprint(
+        setAgentMemoryAccess(blueprint, agentKind, agentId, memoryId, nextAccess)
+      );
+    },
+    [blueprint, onUpdateBlueprint]
+  );
+
   const onEdgesDelete = useCallback(
     (deletedEdges: Edge[]) => {
       const deletedTopologyEdgeIds = new Set<string>();
       const unboundMcpsByAgent = new Map<string, Set<string>>();
+      const unboundMemories: Array<{ agentId: string; memoryId: string }> = [];
       const unboundHookIds = new Set<string>();
 
       for (const edge of deletedEdges) {
-        if (edge.id.startsWith("mcp_bind_")) {
+        if (edge.id.startsWith("mem-edge::")) {
+          const src = parseCanvasNodeKey(edge.source);
+          const tgt = parseCanvasNodeKey(edge.target);
+          const agentId = src.kind === "memory" ? tgt.id : src.id;
+          const memoryId = src.kind === "memory" ? src.id : tgt.id;
+          unboundMemories.push({ agentId, memoryId });
+        } else if (edge.id.startsWith("mcp_bind_")) {
           const src = parseCanvasNodeKey(edge.source);
           const tgt = parseCanvasNodeKey(edge.target);
           const agentId =
@@ -1284,64 +1556,84 @@ export const ArchitectureCanvas: React.FC<Props> = ({
       const topologyChanged = remainingEdges.length !== blueprint.topology.edges.length;
       const mcpBindingsChanged = unboundMcpsByAgent.size > 0;
       const hookBindingsChanged = unboundHookIds.size > 0;
+      const memoryBindingsChanged = unboundMemories.length > 0;
 
-      if (!topologyChanged && !mcpBindingsChanged && !hookBindingsChanged) return;
+      if (
+        !topologyChanged &&
+        !mcpBindingsChanged &&
+        !hookBindingsChanged &&
+        !memoryBindingsChanged
+      ) {
+        return;
+      }
 
-      const agentIds = new Set([
-        blueprint.orchestrator.id,
-        ...blueprint.subagents.map((s) => s.id),
-      ]);
-      const skillIds = new Set(blueprint.skills.map((s) => s.id));
-      const workflowEdges = remainingEdges
-        .filter((e) => agentIds.has(e.source) && agentIds.has(e.target))
-        .sort((a, b) => a.order - b.order)
-        .map((e, i) => ({ ...e, order: i + 1 }));
-      const skillEdges = remainingEdges
-        .filter(
-          (e) =>
-            (agentIds.has(e.source) && skillIds.has(e.target)) ||
-            (skillIds.has(e.source) && agentIds.has(e.target))
-        )
-        .map((e) =>
-          skillIds.has(e.source)
-            ? { ...e, source: e.target, target: e.source, required: false, max_loops: 1 }
-            : e
-        )
-        .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target))
-        .map((e, i) => ({ ...e, order: workflowEdges.length + i + 1 }));
+      let nextBp = blueprint;
 
-      const orchRemovedMcps = unboundMcpsByAgent.get(blueprint.orchestrator.id);
+      if (topologyChanged || mcpBindingsChanged || hookBindingsChanged) {
+        const agentIds = new Set([
+          blueprint.orchestrator.id,
+          ...blueprint.subagents.map((s) => s.id),
+        ]);
+        const skillIds = new Set(blueprint.skills.map((s) => s.id));
+        const workflowEdges = remainingEdges
+          .filter((e) => agentIds.has(e.source) && agentIds.has(e.target))
+          .sort((a, b) => a.order - b.order)
+          .map((e, i) => ({ ...e, order: i + 1 }));
+        const skillEdges = remainingEdges
+          .filter(
+            (e) =>
+              (agentIds.has(e.source) && skillIds.has(e.target)) ||
+              (skillIds.has(e.source) && agentIds.has(e.target))
+          )
+          .map((e) =>
+            skillIds.has(e.source)
+              ? { ...e, source: e.target, target: e.source, required: false, max_loops: 1 }
+              : e
+          )
+          .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target))
+          .map((e, i) => ({ ...e, order: workflowEdges.length + i + 1 }));
 
-      onUpdateBlueprint({
-        ...blueprint,
-        orchestrator: orchRemovedMcps
-          ? {
-              ...blueprint.orchestrator,
-              mcp_servers: (blueprint.orchestrator.mcp_servers || []).filter(
-                (m) => !orchRemovedMcps.has(m)
-              ),
-            }
-          : blueprint.orchestrator,
-        subagents: mcpBindingsChanged
-          ? blueprint.subagents.map((sa) => {
-              const removedSet = unboundMcpsByAgent.get(sa.id);
-              if (!removedSet) return sa;
-              return {
-                ...sa,
-                mcp_servers: (sa.mcp_servers || []).filter((m) => !removedSet.has(m)),
-              };
-            })
-          : blueprint.subagents,
-        hooks: hookBindingsChanged
-          ? blueprint.hooks.map((hk) =>
-              unboundHookIds.has(hk.id) ? { ...hk, target_agent: "*" } : hk
-            )
-          : blueprint.hooks,
-        topology: {
-          ...blueprint.topology,
-          edges: [...workflowEdges, ...skillEdges],
-        },
-      });
+        const orchRemovedMcps = unboundMcpsByAgent.get(blueprint.orchestrator.id);
+
+        nextBp = {
+          ...nextBp,
+          orchestrator: orchRemovedMcps
+            ? {
+                ...nextBp.orchestrator,
+                mcp_servers: (nextBp.orchestrator.mcp_servers || []).filter(
+                  (m) => !orchRemovedMcps.has(m)
+                ),
+              }
+            : nextBp.orchestrator,
+          subagents: mcpBindingsChanged
+            ? nextBp.subagents.map((sa) => {
+                const removedSet = unboundMcpsByAgent.get(sa.id);
+                if (!removedSet) return sa;
+                return {
+                  ...sa,
+                  mcp_servers: (sa.mcp_servers || []).filter((m) => !removedSet.has(m)),
+                };
+              })
+            : nextBp.subagents,
+          hooks: hookBindingsChanged
+            ? nextBp.hooks.map((hk) =>
+                unboundHookIds.has(hk.id) ? { ...hk, target_agent: "*" } : hk
+              )
+            : nextBp.hooks,
+          topology: {
+            ...nextBp.topology,
+            edges: [...workflowEdges, ...skillEdges],
+          },
+        };
+      }
+
+      for (const { agentId, memoryId } of unboundMemories) {
+        const agentKind =
+          agentId === nextBp.orchestrator.id ? "orchestrator" : "subagent";
+        nextBp = setAgentMemoryAccess(nextBp, agentKind, agentId, memoryId, "none");
+      }
+
+      onUpdateBlueprint(nextBp);
     },
     [blueprint, onUpdateBlueprint]
   );
@@ -1357,6 +1649,7 @@ export const ArchitectureCanvas: React.FC<Props> = ({
         onEdgesChange={onEdgesChange}
         onNodesDelete={onNodesDelete}
         onEdgesDelete={onEdgesDelete}
+        onEdgeClick={onEdgeClick}
         onNodeDragStop={onNodeDragStop}
         onConnect={onConnect}
         onNodeClick={(_, node) => onSelectNode(node.id)}
@@ -1395,6 +1688,8 @@ export const ArchitectureCanvas: React.FC<Props> = ({
               ? "#06b6d4"
               : n.data?.nodeType === "mcp"
               ? "#a855f7"
+              : n.data?.nodeType === "memory"
+              ? "#f43f5e"
               : n.data?.nodeType === "hook"
               ? "#f59e0b"
               : "#10b981"

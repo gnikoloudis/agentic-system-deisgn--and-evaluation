@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -203,7 +205,7 @@ def create_isolated_sandbox(
         _run_git(["add", "-A"], cwd=sandbox_dir)
         _run_git(["commit", "-m", "HarnessForge baseline snapshot"], cwd=sandbox_dir)
 
-    # Configure git exclusions so compiled harness files do not pollute task diff evaluation
+    # Configure git exclusions so compiled harness files and non-tracked memory files do not pollute task diff evaluation
     git_dir_res = _run_git(["rev-parse", "--git-dir"], cwd=sandbox_dir)
     if git_dir_res.returncode == 0:
         git_dir = Path(git_dir_res.stdout.strip())
@@ -212,25 +214,45 @@ def create_isolated_sandbox(
         info_exclude = git_dir / "info" / "exclude"
         info_exclude.parent.mkdir(parents=True, exist_ok=True)
         existing = read_text_sanitized(info_exclude) if info_exclude.exists() else ""
-        extra_lines = "\n".join(HARNESS_GENERATED_EXCLUDES)
+        exclude_entries = list(dict.fromkeys([*HARNESS_GENERATED_EXCLUDES, *(compilation.memory_excludes or [])]))
+        extra_lines = "\n".join(exclude_entries)
         info_exclude.write_text(existing.rstrip() + "\n" + extra_lines + "\n", encoding="utf-8")
 
-    # Deploy compiled architecture files into the sandbox
-    deploy_compiled_files(compilation, sandbox_dir)
+    # Deploy compiled architecture files into the sandbox (always fresh seeds in benchmark sandboxes)
+    deploy_compiled_files(compilation, sandbox_dir, preserve_existing_memory=False)
     return sandbox_dir
 
 
+def _load_sandbox_memory_excludes(sandbox_dir: Path) -> List[str]:
+    cfg_path = sandbox_dir / ".harness-eval" / "topology_config.json"
+    if not cfg_path.exists():
+        return []
+    try:
+        data = json.loads(read_text_sanitized(cfg_path))
+        if isinstance(data, dict) and isinstance(data.get("memory_excludes"), list):
+            return [
+                re.sub(r"^(?:\./)+", "", str(p).strip().replace("\\", "/"))
+                for p in data["memory_excludes"]
+                if isinstance(p, str) and p.strip()
+            ]
+    except Exception:
+        pass
+    return []
+
+
 def extract_sandbox_git_diff(sandbox_dir: Path) -> Tuple[str, List[str]]:
-    """Extract unified git diff and list of changed task files (excluding injected harness configs)."""
+    """Extract unified git diff and list of changed task files (excluding injected harness configs & untracked memory)."""
     if not sandbox_dir.exists():
         return "", []
 
     # Stage untracked task files (exclude list filters out harness configs)
     _run_git(["add", "-N", "."], cwd=sandbox_dir)
-    diff_res = _run_git(["diff", "HEAD"], cwd=sandbox_dir)
-    name_res = _run_git(["diff", "--name-only", "HEAD"], cwd=sandbox_dir)
+    mem_excludes = _load_sandbox_memory_excludes(sandbox_dir)
+    pathspec_args = ["--", ".", *(f":(exclude){p}" for p in mem_excludes)] if mem_excludes else []
+    diff_res = _run_git(["diff", "HEAD", *pathspec_args], cwd=sandbox_dir)
+    name_res = _run_git(["diff", "--name-only", "HEAD", *pathspec_args], cwd=sandbox_dir)
 
-    excluded_prefixes = tuple(e.rstrip("/") for e in HARNESS_GENERATED_EXCLUDES)
+    excluded_prefixes = tuple(e.rstrip("/") for e in (*HARNESS_GENERATED_EXCLUDES, *mem_excludes))
     changed_files: List[str] = []
     for line in (name_res.stdout or "").splitlines():
         clean = sanitize_surrogates(line.strip().replace("\\", "/"))

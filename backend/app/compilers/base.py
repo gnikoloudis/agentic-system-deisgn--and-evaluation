@@ -21,9 +21,13 @@ from app.schemas.blueprint import (
     HarnessType,
     MCPServerSpec,
     OrchestratorSpec,
+    ResolvedMemoryBinding,
     RoleSpec,
     SkillSpec,
     SubagentSpec,
+    TopologyEdge,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
 )
 from app.utils.unicode import (
     SanitizedBaseModel,
@@ -700,14 +704,194 @@ def render_role_definition_markdown(role: Optional[RoleSpec]) -> str:
     return "\n".join(lines) + "\n"
 
 
+AUTO_MEMORY_SKILL_MARKER = "<!-- harnessforge:auto-memory-skill -->"
+
+
+def resolve_effective_skills_with_memory(
+    bp: AgentArchitecture,
+) -> tuple[List[SkillSpec], List[TopologyEdge]]:
+    """Return effective skills and agent->skill edges, synthesizing /recall and /remember when enabled.
+
+    Never mutates `bp` in place. Preserves any user-defined skill with id/slug `'recall'` or `'remember'`.
+    """
+    skills = list(bp.skills)
+    skill_edges = list(bp.skill_binding_edges())
+
+    any_store_auto = any(m.auto_generate_skills for m in bp.memory_stores) or any(
+        pm.auto_generate_skills
+        for ag in (bp.orchestrator, *bp.subagents)
+        for pm in ag.private_memory
+    )
+    if not bp.auto_generate_memory_skills and not any_store_auto:
+        return skills, skill_edges
+
+    all_agents: List[Union[OrchestratorSpec, SubagentSpec]] = [bp.orchestrator, *bp.subagents]
+    read_agents: List[str] = []
+    write_agents: List[str] = []
+    recall_store_lines: List[str] = []
+    remember_store_lines: List[str] = []
+    seen_recall_ids: set[str] = set()
+    seen_remember_ids: set[str] = set()
+
+    for ag in all_agents:
+        bindings = effective_memory_bindings_for_agent(bp, ag.id)
+        qualifying: List[ResolvedMemoryBinding] = (
+            bindings
+            if bp.auto_generate_memory_skills
+            else [b for b in bindings if b.store.auto_generate_skills]
+        )
+        if qualifying:
+            read_agents.append(ag.id)
+            for b in qualifying:
+                target_desc = (
+                    f"`{b.resolved_path}`"
+                    if b.resolved_path
+                    else (f"MCP `{b.store.mcp_server_id}`" if b.store.mcp_server_id else "native memory")
+                )
+                if b.store.id not in seen_recall_ids:
+                    seen_recall_ids.add(b.store.id)
+                    recall_store_lines.append(f"- `{b.store.id}` ({b.store.backend}, {b.store.kind}): {target_desc}")
+                if b.access == "read_write" and b.store.id not in seen_remember_ids:
+                    seen_remember_ids.add(b.store.id)
+                    remember_store_lines.append(f"- `{b.store.id}` ({b.store.backend}, {b.store.kind}): {target_desc}")
+            if any(b.access == "read_write" for b in qualifying):
+                write_agents.append(ag.id)
+        elif bp.auto_generate_memory_skills and ag.native_memory_scope:
+            read_agents.append(ag.id)
+            write_agents.append(ag.id)
+
+    if not read_agents and not write_agents:
+        return skills, skill_edges
+
+    existing_slugs = {sk.id for sk in skills} | {resolve_effective_skill_slug(sk) for sk in skills}
+    next_order = (max((e.order for e in skill_edges), default=0)) + 1
+
+    if "recall" not in existing_slugs and read_agents:
+        stores_block = "\n".join(recall_store_lines) if recall_store_lines else "- Configured project/native memory stores"
+        recall_skill = SkillSpec(
+            id="recall",
+            name="Recall Memory",
+            description="Consult configured persistent/session memory stores before acting to retrieve prior decisions, conventions, and context.",
+            instructions=(
+                f"{AUTO_MEMORY_SKILL_MARKER}\n\n"
+                "# /recall — Memory Recall Procedure\n\n"
+                "Before exploring source files or proposing edits, read relevant entries from your authorized memory stores:\n"
+                f"{stores_block}\n\n"
+                "1. Check both shared project memory and your agent-private memory (if configured).\n"
+                "2. Respect `read` vs `read_write` bounds.\n"
+                "3. Apply recalled conventions and decisions consistently throughout execution.\n"
+            ),
+        )
+        skills.append(recall_skill)
+        for aid in read_agents:
+            skill_edges.append(
+                TopologyEdge(
+                    id=f"auto-memory-{aid}-recall",
+                    source=aid,
+                    target="recall",
+                    condition="Applies /recall",
+                    order=next_order,
+                    required=False,
+                    max_loops=1,
+                    edge_type="handoff",
+                )
+            )
+            next_order += 1
+
+    if "remember" not in existing_slugs and write_agents:
+        stores_block = "\n".join(remember_store_lines) if remember_store_lines else "- Authorized read_write memory stores"
+        remember_skill = SkillSpec(
+            id="remember",
+            name="Remember Insight",
+            description="Persist verified architecture decisions, conventions, bug fixes, and lessons learned into authorized read_write memory stores.",
+            instructions=(
+                f"{AUTO_MEMORY_SKILL_MARKER}\n\n"
+                "# /remember — Memory Persistence Procedure\n\n"
+                "When you establish verified conventions, resolve non-obvious root causes, or finish key milestones, persist concise structured notes into authorized writable stores:\n"
+                f"{stores_block}\n\n"
+                "1. Never write secrets or noisy raw logs.\n"
+                "2. Keep entries concise, factual, and deduplicated against existing entries.\n"
+                "3. Before context compaction or task completion, flush unsaved durable learnings to stores marked `flush_on_compact` or `flush_on_stop`.\n"
+            ),
+        )
+        skills.append(remember_skill)
+        for aid in write_agents:
+            skill_edges.append(
+                TopologyEdge(
+                    id=f"auto-memory-{aid}-remember",
+                    source=aid,
+                    target="remember",
+                    condition="Applies /remember",
+                    order=next_order,
+                    required=False,
+                    max_loops=1,
+                    edge_type="handoff",
+                )
+            )
+            next_order += 1
+
+    skill_edges.sort(key=lambda e: (e.source.lower(), e.target.lower()))
+    return skills, skill_edges
+
+
+def render_agent_memory_access_markdown(
+    bp: AgentArchitecture,
+    agent_id: str,
+) -> str:
+    """Render `## Memory Access` markdown block for an agent when it has memory bindings, private stores, or native scope."""
+    agent_spec: Optional[Union[OrchestratorSpec, SubagentSpec]] = (
+        bp.orchestrator
+        if bp.orchestrator.id == agent_id
+        else next((sa for sa in bp.subagents if sa.id == agent_id), None)
+    )
+    if agent_spec is None:
+        return ""
+    bindings = effective_memory_bindings_for_agent(bp, agent_id)
+    native_scope = agent_spec.native_memory_scope
+    if not bindings and not native_scope:
+        return ""
+
+    lines: List[str] = ["", "## Memory Access"]
+    if native_scope:
+        lines.append(f"- **Native Memory Scope**: `{native_scope}`")
+    has_readonly = False
+    for b in bindings:
+        mode_badge = "READ-WRITE" if b.access == "read_write" else "READ-ONLY (writes blocked)"
+        if b.access == "read":
+            has_readonly = True
+        scope_badge = "private" if b.is_private else "shared"
+        if b.store.backend == "file" and b.resolved_path:
+            target_part = f"path `{b.resolved_path}` (`{b.store.format}`)"
+        elif b.store.backend == "mcp":
+            target_part = f"MCP server `{b.store.mcp_server_id or 'unassigned'}`"
+        else:
+            eff_native = b.store.native_scope or native_scope or "project"
+            target_part = f"native scope `{eff_native}`"
+        desc = b.store.description.strip() or b.store.name
+        lifecycle_flags: List[str] = [b.store.kind, b.store.lifetime, scope_badge]
+        if b.store.flush_on_compact:
+            lifecycle_flags.append("flush_on_compact")
+        if b.store.flush_on_stop:
+            lifecycle_flags.append("flush_on_stop")
+        lines.append(
+            f"- **`{b.store.id}`** (`{b.access}` — {mode_badge}): {desc} | {target_part} [{', '.join(lifecycle_flags)}]"
+        )
+        if b.instructions.strip():
+            lines.append(f"  - *Guidance*: {b.instructions.strip()}")
+    if has_readonly:
+        lines.append("- **Constraint**: Do NOT modify or overwrite read-only memory stores; writes to them are blocked.")
+    return "\n".join(lines) + "\n"
+
+
 def render_agent_runtime_constraints_markdown(
     agent_spec: Union[OrchestratorSpec, SubagentSpec],
     assigned_skills: List[SkillSpec],
     resolved_model: str,
     role_description: Optional[str] = None,
     compiled_registry: Optional[CompiledMcpRegistry] = None,
+    blueprint: Optional[AgentArchitecture] = None,
 ) -> str:
-    """Render complete canvas-configured runtime constraints (tools, permissions, commands, skills, MCP) for an agent."""
+    """Render complete canvas-configured runtime constraints (tools, permissions, commands, skills, MCP, memory) for an agent."""
     effective_role = role_description if role_description is not None else agent_spec.role
     lines: List[str] = ["", "## Agent Runtime Specification"]
     lines.append(f"- **Agent ID**: `{agent_spec.id}` | **Role**: {effective_role}")
@@ -751,6 +935,21 @@ def render_agent_runtime_constraints_markdown(
             + ", ".join(mcp_badges)
             + "."
         )
+
+    if blueprint is not None:
+        mem_md = render_agent_memory_access_markdown(blueprint, agent_spec.id).strip()
+        if mem_md:
+            lines.append("")
+            lines.append(mem_md)
+    elif agent_spec.memory_access or agent_spec.private_memory or agent_spec.native_memory_scope:
+        lines.append("")
+        lines.append("## Memory Access")
+        if agent_spec.native_memory_scope:
+            lines.append(f"- **Native Memory Scope**: `{agent_spec.native_memory_scope}`")
+        for b in agent_spec.memory_access:
+            lines.append(f"- **`{b.memory_id}`** (`{b.access}`)" + (f": {b.instructions}" if b.instructions else ""))
+        for pm in agent_spec.private_memory:
+            lines.append(f"- **`{pm.id}`** (`read_write`, private): {pm.description or pm.name}")
 
     return "\n".join(lines) + "\n"
 
@@ -884,7 +1083,12 @@ def render_subagent_system_prompt_body(
     registry = compiled_registry or resolve_compiled_mcp_registry(blueprint)
     linked_role = blueprint.role_for_subagent(sa)
     eff_role = blueprint.effective_role_description(sa)
-    sa_skills = blueprint.skills_for_agent(sa.id)
+    effective_skills, effective_skill_edges = resolve_effective_skills_with_memory(blueprint)
+    bound_skill_ids = {e.target for e in effective_skill_edges if e.source == sa.id}
+    sa_skills = sorted(
+        [sk for sk in effective_skills if sk.id in bound_skill_ids],
+        key=lambda sk: sk.id.lower(),
+    )
 
     sections: List[str] = []
     sys_prompt = (sa.system_prompt or "").strip()
@@ -902,6 +1106,7 @@ def render_subagent_system_prompt_body(
         resolved_model,
         role_description=eff_role,
         compiled_registry=registry,
+        blueprint=blueprint,
     ).strip()
     if constraints_md:
         sections.append(constraints_md)
@@ -988,11 +1193,16 @@ class HarnessAdapter(ABC):
         """Compile the visual graph topology, subagent roster, permissions, and hooks into an explicit routing contract."""
         bp.normalize_topology_edges()
         registry = compiled_registry or resolve_compiled_mcp_registry(bp)
+        effective_skills, skill_edges = resolve_effective_skills_with_memory(bp)
         orch_resolved_model = self.resolve_agent_model(bp.orchestrator)
         orch_tools_str = ", ".join(f"`{t}`" for t in bp.orchestrator.tools) if bp.orchestrator.tools else "None"
         orch_mcp_badges = _format_agent_mcp_badges(bp.orchestrator, registry)
         orch_mcp_str = ", ".join(orch_mcp_badges) if orch_mcp_badges else "None"
-        orch_skills = bp.skills_for_agent(bp.orchestrator.id)
+        orch_bound_ids = {e.target for e in skill_edges if e.source == bp.orchestrator.id}
+        orch_skills = sorted(
+            [sk for sk in effective_skills if sk.id in orch_bound_ids],
+            key=lambda sk: sk.id.lower(),
+        )
         orch_skills_str = (
             ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in orch_skills) if orch_skills else "None"
         )
@@ -1024,6 +1234,7 @@ class HarnessAdapter(ABC):
             f"- **Max Turns**: `{bp.orchestrator.budgets.max_turns}`",
             f"- **Max Budget (USD)**: `${bp.orchestrator.budgets.max_cost_usd:.2f}`",
             f"- **Timeout**: `{bp.orchestrator.budgets.timeout_seconds}s`",
+            f"- **Context Compaction Threshold**: `{bp.orchestrator.budgets.context_compaction_threshold_pct}%`",
             f"- **Orchestrator Direct File Write Allowed**: `{orch_perms.allow_write}`",
             f"- **Orchestrator Direct Shell Execution Allowed**: `{orch_perms.allow_shell}`",
             f"- **Orchestrator Network Access Allowed**: `{orch_perms.allow_network}`",
@@ -1046,7 +1257,11 @@ class HarnessAdapter(ABC):
             lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
             for sa in bp.subagents:
                 sa_tools_str = ", ".join(f"`{t}`" for t in sa.tools) if sa.tools else "None"
-                sa_skills = bp.skills_for_agent(sa.id)
+                sa_bound_ids = {e.target for e in skill_edges if e.source == sa.id}
+                sa_skills = sorted(
+                    [sk for sk in effective_skills if sk.id in sa_bound_ids],
+                    key=lambda sk: sk.id.lower(),
+                )
                 sa_skills_str = (
                     ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in sa_skills) if sa_skills else "None"
                 )
@@ -1065,7 +1280,6 @@ class HarnessAdapter(ABC):
 
         bp.normalize_topology_edges()
         workflow_edges = bp.workflow_handoff_edges()
-        skill_edges = bp.skill_binding_edges()
 
         if workflow_edges or bp.topology.pattern in CANONICAL_TOPOLOGY_PATTERNS:
             lines.append(
@@ -1088,9 +1302,9 @@ class HarnessAdapter(ABC):
                 lines.append(protocol_md)
             lines.append("")
 
-        if bp.skills:
+        if effective_skills:
             lines.append("## 5. Available Skills & Workflows")
-            for sk in bp.skills:
+            for sk in effective_skills:
                 slug = resolve_effective_skill_slug(sk)
                 cmd = f" (`/{slug}`)"
                 assigned_agents = sorted(
@@ -1148,6 +1362,58 @@ class HarnessAdapter(ABC):
                 lines.append(
                     f"- **`{entry.compiled_id}`** [{scope_note}] (`{srv.transport}`: {endpoint}){cwd_part}{desc_part} | **Assigned to**: {assigned_str}"
                 )
+            lines.append("")
+
+        if bp.has_memory_configuration():
+            lines.append("## 6c. Memory Architecture")
+            if bp.auto_generate_memory_skills:
+                lines.append("- **Auto-Generated Memory Skills**: Enabled (`/recall` and `/remember`)")
+            if bp.memory_stores:
+                lines.append("### Shared Memory Stores")
+                all_agents = [bp.orchestrator, *bp.subagents]
+                for store in bp.memory_stores:
+                    eff_path = resolve_effective_memory_path(store)
+                    loc_parts: List[str] = []
+                    if eff_path:
+                        loc_parts.append(f"path: `{eff_path}`")
+                    if store.backend == "native" and store.native_scope:
+                        loc_parts.append(f"scope: `{store.native_scope}`")
+                    if store.backend == "mcp" and store.mcp_server_id:
+                        loc_parts.append(f"mcp: `{store.mcp_server_id}`")
+                    loc_str = f" ({', '.join(loc_parts)})" if loc_parts else ""
+                    flags: List[str] = [f"flush_on_compact={store.flush_on_compact}", f"flush_on_stop={store.flush_on_stop}", f"track_in_git={store.track_in_git}"]
+                    if store.max_entries is not None:
+                        flags.append(f"max_entries={store.max_entries}")
+                    if store.retention_policy:
+                        flags.append(f"retention={store.retention_policy}")
+                    bound_desc: List[str] = []
+                    for ag in all_agents:
+                        for b in effective_memory_bindings_for_agent(bp, ag.id):
+                            if not b.is_private and b.store.id == store.id:
+                                bound_desc.append(f"`{ag.id}` (`{b.access}`)")
+                    access_summary = ", ".join(bound_desc) if bound_desc else "*Unbound*"
+                    desc_txt = f" — {store.description.strip()}" if store.description.strip() else ""
+                    lines.append(
+                        f"- **`{store.id}`** (`{store.backend}`, `{store.kind}`, `{store.lifetime}`){loc_str} "
+                        f"[{', '.join(flags)}]{desc_txt} | **Assigned to**: {access_summary}"
+                    )
+
+            agent_mem_rows: List[str] = []
+            for ag in (bp.orchestrator, *bp.subagents):
+                bindings = effective_memory_bindings_for_agent(bp, ag.id)
+                if not bindings and not ag.native_memory_scope:
+                    continue
+                parts: List[str] = []
+                if ag.native_memory_scope:
+                    parts.append(f"native_scope=`{ag.native_memory_scope}`")
+                for b in bindings:
+                    scope_tag = "private" if b.is_private else "shared"
+                    path_note = f" -> `{b.resolved_path}`" if b.resolved_path else ""
+                    parts.append(f"`{b.store.id}` (`{b.access}`, {scope_tag}{path_note})")
+                agent_mem_rows.append(f"- **`{ag.id}`**: {'; '.join(parts)}")
+            if agent_mem_rows:
+                lines.append("### Agent Memory Bindings & Private Stores")
+                lines.extend(agent_mem_rows)
             lines.append("")
 
         return "\n".join(lines)

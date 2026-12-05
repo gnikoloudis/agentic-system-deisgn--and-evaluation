@@ -141,7 +141,7 @@ export const QUICKSTART_PIPELINE_STEPS: QuickstartPipelineStep[] = [
     practicalAction:
       "Choose an existing practice assignment or build one from a template with automatic Pass/Fail grading checks.",
     technicalAction:
-      "Define TaskSpec YAML (workspace_source, expected_subagents, weighted Verifier checks across 10 deterministic types, and rubric dimensions).",
+      "Define TaskSpec YAML (workspace_source, expected_subagents, weighted Verifier checks across 11 deterministic types, and rubric dimensions).",
   },
   {
     stepNumber: 3,
@@ -529,22 +529,24 @@ npm run dev`,
     sections: [
       {
         id: "arch-nodes-edges",
-        title: "Canvas Primitives: 5 Node Types & 8 Edge Types",
+        title: "Canvas Primitives: 6 Node Types & 8 Edge Types",
         practicalSummary:
-          "Drag cards to organize your diagram, and drag from the bottom dot of one card to the top dot of another to wire workflow handoffs, skill assignments, guardrails, or MCP connections.",
+          "Drag cards to organize your diagram, and drag from the bottom dot of one card to the top dot of another to wire workflow handoffs, skill assignments, guardrails, MCP servers, or memory stores.",
         practicalBullets: [
           "Indigo Card — Root Orchestrator: The lead coordinator that delegates work in order.",
           "Cyan Card — Subagent: A focused specialist (Planner, Coder, Verifier, Analyst, etc.).",
           "Emerald Card — Skill: A reusable playbook or checklist attached to specific agents.",
           "Amber Card — Guardrail Hook: An automatic safety or workflow rule enforced at runtime.",
           "Purple Card — Independent MCP Server: A shared external tool node linked to one or more agents.",
+          "Rose Card — Shared Memory Store: Persistent or session memory shared across authorized agents with R (Read) or RW (Read/Write) edges.",
         ],
         technicalSummary:
-          "Canvas nodes use prefixed keys (orchestrator:, subagent:, skill:, hook:, mcp:) persisted under visual_layout.nodes. Agent-to-Agent edges support 8 semantic EdgeTypes and prompt/hook/dual enforcement modes.",
+          "Canvas nodes use prefixed keys (orchestrator:, subagent:, skill:, hook:, mcp:, memory:) persisted under visual_layout.nodes. Agent-to-Agent edges support 8 semantic EdgeTypes and prompt/hook/dual enforcement modes; Agent-to-Memory edges derive purely from agent.memory_access (id: mem-edge::<agentId>::<memoryId>).",
         technicalBullets: [
           "enforcement_mode: 'prompt' (system prompt contract only), 'hook' (runtime hook_runner.py blocking only), or 'dual' (recommended: both prompt instructions and runtime enforcement).",
           "Workflow Handoff Edges sort by explicit 1..N order; toggle Required vs. Conditional and configure max_loops per edge.",
           "Skill edges (Agent <-> Skill) normalize directionally to Agent -> Skill and appear sorted by @agent_id in the Inspector.",
+          "Memory edges (Agent <-> Memory) derive from agent.memory_access (click an edge to toggle R <-> RW, delete to unbind) without polluting topology.edges.",
         ],
       },
       {
@@ -639,6 +641,52 @@ hooks:
         ],
       },
       {
+        id: "arch-blueprint-memory",
+        title: "Blueprint Memory: Shared Stores, Private Memory & /remember / /recall",
+        practicalSummary:
+          "Give your AI team durable project memory or short-lived working scratchpads in the Memory tab or Agent Inspector. Control exactly who can only read (R) versus update (RW), and auto-save key insights before context compaction or session exit.",
+        practicalBullets: [
+          "3 Memory Backends: 'file' (Markdown/JSON workspace files with optional seed content), 'native' (harness built-in project/user/local memory), and 'mcp' (external servers like memory-kg Knowledge Graph).",
+          "4 Memory Kinds: 'semantic' (facts & architecture invariants), 'episodic' (session lessons & bug retrospectives), 'working' (ephemeral run scratchpads), and 'procedural' (how-to workflows).",
+          "Least-Privilege R vs. RW Enforcement: Grant Read-Only (R) to Reviewers/Planners and Read/Write (RW) to Builders/Coordinators — runtime hooks block unauthorized writes to R stores.",
+          "Automatic Flush Triggers: Enable 'Flush on Compact' (triggers at orchestrator.budgets.context_compaction_threshold_pct via PreCompact) and 'Flush on Stop' so important discoveries aren't lost.",
+          "One-Click /remember & /recall Skills: Toggle 'auto_generate_memory_skills' to compile ready-to-use /remember and /recall slash skills from your blueprint's memory bindings.",
+          "Shared vs. Agent Private: Shared stores appear as Rose canvas nodes wired to multiple agents; Agent Private stores stay encapsulated inside one agent unless promoted to Shared.",
+        ],
+        technicalSummary:
+          "First-class MemoryStoreSpec definitions live in blueprint.memory_stores[] (shared, canvas key `memory:<id>`) and agent.private_memory[] (private), bound via agent.memory_access[] (`read` | `read_write`, `instructions`) and agent.native_memory_scope.",
+        technicalBullets: [
+          "File backend resolves default paths to `.harness-eval/memory/<id>.<md|json>` (shared) or `.harness-eval/memory/<agent_id>/<id>.<md|json>` (private); `track_in_git: false` adds non-.harness-eval paths to `CompilationResult.memory_excludes` and preserves existing user files via `preserve_if_exists`.",
+          "Runtime guardrails in `.harness-eval/hook_runner.py` enforce `read` vs `read_write` access on PreToolUse writes, log memory read/write/blocked-write telemetry, and emit `PreCompact` events when `context_compaction_threshold_pct` (20–99%) triggers.",
+          "One-click Memory presets scaffold Project Knowledge, Episodic Lessons, Session Scratchpad, and Knowledge Graph MCP (auto-registering `memory-kg` in `blueprint.mcp_servers`).",
+        ],
+        codeSnippets: [
+          {
+            id: "arch-memory-yaml",
+            title: "Blueprint Memory YAML Example (Shared + Private + Compaction)",
+            language: "yaml",
+            code: `auto_generate_memory_skills: true
+memory_stores:
+  - id: project-knowledge
+    name: Project Knowledge Base
+    backend: file
+    kind: semantic
+    lifetime: persistent
+    format: markdown
+    flush_on_compact: true
+    auto_generate_skills: true
+orchestrator:
+  native_memory_scope: project
+  budgets:
+    context_compaction_threshold_pct: 80
+  memory_access:
+    - memory_id: project-knowledge
+      access: read_write
+      instructions: "Record verified architectural decisions before compacting."`,
+          },
+        ],
+      },
+      {
         id: "arch-compile-deploy",
         title: "Compiled Files, Deploy & Link Docs, and Model Tiers",
         practicalSummary:
@@ -681,11 +729,11 @@ hooks:
     order: "03",
     title: "Benchmark Tasks & Verifiers",
     shortTitle: "Tasks & Verifiers",
-    subtitle: "Define reproducible assignments and all 10 deterministic checks",
+    subtitle: "Define reproducible assignments and all 11 deterministic checks",
     practicalSummary:
       "Tab 2 lets you build reusable practice assignments and objective Pass/Fail checklists — covering both software codebases and no-code Business Analysis / Consulting documents.",
     technicalSummary:
-      "Author TaskSpec YAML specifications with isolated workspace_source paths, expected_subagents, weighted Verifier checks (across 10 deterministic grader types), and Judge rubric dimensions.",
+      "Author TaskSpec YAML specifications with isolated workspace_source paths, expected_subagents, weighted Verifier checks (across 11 deterministic grader types), and Judge rubric dimensions.",
     targetTab: "tasks",
     targetTabLabel: "Go to Benchmark Tasks",
     sections: [
@@ -708,7 +756,7 @@ hooks:
       },
       {
         id: "tasks-10-verifiers",
-        title: "All 10 Deterministic Verifier Types (Layer 1 — 45% Weight)",
+        title: "All 11 Deterministic Verifier Types (Layer 1 — 45% Weight)",
         practicalSummary:
           "Mix and match code/build checks with no-code document audits. Required checks flag a run as incomplete if they fail, while Weights control each check's share of the 45% Deterministic score.",
         practicalBullets: [
@@ -719,6 +767,7 @@ hooks:
           "markdown_sections_present: Confirms all comma-separated Markdown headings exist in the target document.",
           "user_story_invest_check: Audits Connextra stories, Ron Jeffries' 3 Cs (Card, Conversation, Confirmation BDD Given/When/Then & TC-xxx), Bill Wake's INVEST, and DoR/DoD.",
           "mermaid_diagram_valid: Validates fenced ```mermaid blocks (flowchart, sequenceDiagram, stateDiagram-v2, erDiagram).",
+          "memory_updated: Verifies that a target (or any seeded) memory store file was updated beyond its initial seed hash (and optionally matches a required regex pattern).",
           "git_diff_contains / git_diff_max_lines: Confirms expected files changed in git diff and patch size stays concise.",
         ],
         technicalSummary:
@@ -726,7 +775,7 @@ hooks:
         technicalBullets: [
           "Each check specifies weight (0.5–5.0), required (boolean), and timeout_seconds (5–300s).",
           "all_required_verifiers_passed flips to false if any check with required: true fails.",
-          "One-click buttons in Tab 2 insert pre-configured npm run build, npx tsc -b, pytest -v, User Story INVEST, Required Sections, and Mermaid verifiers.",
+          "One-click buttons in Tab 2 insert pre-configured npm run build, npx tsc -b, pytest -v, User Story INVEST, Required Sections, Mermaid, and Memory Updated verifiers.",
         ],
         codeSnippets: [
           {
@@ -827,7 +876,7 @@ verifiers:
           "TopologyViolation Cards: Highlight exact hook blocks (e.g. Root Orchestrator attempted direct file write) so you can tighten prompts or workflow edges.",
         ],
         technicalSummary:
-          "Telemetry coalesces .harness-eval/telemetry.jsonl hook emissions and parsed CLI transcripts into SessionStart, SubagentStart, PreToolUse, PostToolUse, TopologyViolation, SubagentStop, and SessionStop events.",
+          "Telemetry coalesces .harness-eval/telemetry.jsonl hook emissions and parsed CLI transcripts into SessionStart, SubagentStart, PreToolUse, PostToolUse, PreCompact, TopologyViolation, SubagentStop, and SessionStop events.",
         technicalBullets: [
           "Every PreToolUse/SubagentStart tracks agent_id, tool_name, duration_ms, input_tokens, output_tokens, cache_read_tokens, and cost_usd.",
           "GET /api/runs/{id}/log renders clean execution.log output for feedback or external review.",
@@ -890,16 +939,18 @@ verifiers:
           "debate-consensus: Confirms the Consensus Judge was reached and debate rounds stayed within max_debate_rounds.",
           "neuro-symbolic: Confirms real deterministic tools/harnesses ran and repair cycles stayed within max_repair_cycles.",
           "artifact-only-pipeline: Confirms required stages ran strictly in sequential order without out-of-order jumps.",
+          "Blueprint Memory Telemetry: Displays Memory Reads, Memory Writes, and Blocked RO Writes in Tab 4 and warns if configured memory was never queried or a read-only binding blocked a write.",
           "Per-Node Breakdown: Horizontal bars highlight if one agent consumed >70% of tokens or time.",
         ],
         technicalSummary:
-          "analyze_trajectory_and_topology() in backend/app/evaluator/trajectory.py enforces pattern-specific adherence penalties and efficiency deductions alongside bottleneck_warnings.",
+          "analyze_trajectory_and_topology() in backend/app/evaluator/trajectory.py enforces pattern-specific adherence penalties and efficiency deductions alongside bottleneck_warnings and Layer 2 memory telemetry counters.",
         technicalBullets: [
           "swarm-p2p: `handoffs_count > max_peer_handoffs` reduces topology adherence; ABAB sequence (`seq[i] == seq[i+2] && seq[i+1] == seq[i+3]`) deducts 0.12 efficiency.",
           "gated-verification: `loop_iterations > max_iterations` adds adherence penalty and escalation warning.",
           "debate-consensus: Checks `judge_ids & visited_set` reachability and `loop_iterations <= max_debate_rounds`.",
           "neuro-symbolic: Checks `has_deterministic_tool_exec` (shell/verifier activity) and `loop_iterations <= max_repair_cycles`.",
           "artifact-only-pipeline: Compares first-visit indices of `required_subagent_edges` targets for strict monotonic order.",
+          "Memory Telemetry: `memory_reads_count`, `memory_writes_count`, and `memory_blocked_writes_count` summarize agent interactions with configured stores.",
         ],
       },
       {
@@ -1171,9 +1222,65 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
     term: "Blueprint",
     category: "Core",
     practicalDefinition:
-      "Your complete saved AI team design: orchestrator, specialists, workflow order, skills, guardrails, and MCP tools.",
+      "Your complete saved AI team design: orchestrator, specialists, workflow order, skills, guardrails, memory stores, and MCP tools.",
     technicalDefinition:
       "AgentArchitecture Pydantic/YAML specification stored in blueprints/*.yaml with two-way sync to the ReactFlow canvas.",
+  },
+  {
+    term: "Blueprint Memory (Shared & Private)",
+    category: "Core",
+    practicalDefinition:
+      "Persistent or session-scoped knowledge stores configured either as shared Rose canvas nodes or private per-agent stores.",
+    technicalDefinition:
+      "`MemoryStoreSpec` entries in `blueprint.memory_stores[]` (canvas key `memory:<id>`) and `agent.private_memory[]`, bound via `agent.memory_access[]` and `native_memory_scope`.",
+  },
+  {
+    term: "Memory Access Control (R vs RW)",
+    category: "Evaluation",
+    practicalDefinition:
+      "Least-privilege permission per agent-memory link: Read-Only (R) allows reading facts while Read/Write (RW) permits updating them.",
+    technicalDefinition:
+      "`AgentMemoryBinding.access` (`read` | `read_write`); runtime hooks block unauthorized writes to `read` bindings and increment `memory_blocked_writes_count`.",
+  },
+  {
+    term: "Memory Backends (file / native / mcp)",
+    category: "MCP & Harness",
+    practicalDefinition:
+      "Choose how memory is stored: local Markdown/JSON workspace files ('file'), harness-native memory ('native'), or an MCP server like Knowledge Graph 'memory-kg' ('mcp').",
+    technicalDefinition:
+      "`MemoryBackend`: `'file' | 'native' | 'mcp'`; `'file'` supports `path`, `format`, `track_in_git`, `seed_content`, and `preserve_if_exists`; `'mcp'` binds `mcp_server_id`.",
+  },
+  {
+    term: "Memory Flush & PreCompact",
+    category: "Evaluation",
+    practicalDefinition:
+      "Automatically prompts agents to save key knowledge before context compaction or when finishing a session.",
+    technicalDefinition:
+      "`flush_on_compact` (triggered at `orchestrator.budgets.context_compaction_threshold_pct`, emitting `PreCompact`) and `flush_on_stop` lifecycle flags.",
+  },
+  {
+    term: "Memory Kinds (semantic / episodic / working / procedural)",
+    category: "Core",
+    practicalDefinition:
+      "Categorizes what a store holds: durable facts (semantic), session lessons (episodic), active scratchpads (working), or repeatable recipes (procedural).",
+    technicalDefinition:
+      "`MemoryKind`: `'semantic' | 'episodic' | 'working' | 'procedural'` paired with `MemoryLifetime`: `'persistent' | 'session'`.",
+  },
+  {
+    term: "memory_updated Verifier",
+    category: "Evaluation",
+    practicalDefinition:
+      "An objective Layer 1 test confirming agents actually wrote new discoveries into a memory file rather than leaving the initial template untouched.",
+    technicalDefinition:
+      "Deterministic verifier comparing current memory file SHA-256 against `memory_seed_hashes` in `topology_config.json` and optional `pattern` regex.",
+  },
+  {
+    term: "/remember & /recall Skills",
+    category: "Core",
+    practicalDefinition:
+      "Auto-generated slash playbooks that teach agents cleanly how to retrieve past context and record durable findings.",
+    technicalDefinition:
+      "Synthesized automatically during compilation when `blueprint.auto_generate_memory_skills` or `store.auto_generate_skills` is enabled.",
   },
   {
     term: "Composite Score",

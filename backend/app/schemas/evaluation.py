@@ -36,6 +36,7 @@ class TelemetryEvent(SanitizedBaseModel):
         "PostToolUse",
         "TopologyViolation",
         "SubagentStop",
+        "PreCompact",
         "SessionStop",
         "AssistantThinking",
         "AssistantMessage",
@@ -124,6 +125,9 @@ class TrajectoryMetrics(SanitizedBaseModel):
     per_node_breakdown: List[NodeMetricsBreakdown] = Field(default_factory=list)
     traversed_edges: List[Dict[str, Any]] = Field(default_factory=list)
     bottleneck_warnings: List[str] = Field(default_factory=list)
+    memory_reads_count: int = 0
+    memory_writes_count: int = 0
+    memory_blocked_writes_count: int = 0
 
 
 class JudgeDimensionScore(SanitizedBaseModel):

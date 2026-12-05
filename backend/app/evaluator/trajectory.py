@@ -37,6 +37,9 @@ def analyze_trajectory_and_topology(
     handoffs_count = 0
     seen_read_paths: Set[str] = set()
     redundant_reads_count = 0
+    memory_reads_count = 0
+    memory_writes_count = 0
+    memory_blocked_writes_count = 0
     has_deterministic_tool_exec = False
 
     visited_subagents: List[str] = []
@@ -85,6 +88,14 @@ def analyze_trajectory_and_topology(
         nb.total_tokens += in_t + out_t + ev.cache_read_tokens
         nb.cost_usd = round(nb.cost_usd + cost_u, 6)
         total_duration_ms += ev_dur
+
+        if ev.metadata:
+            if ev.metadata.get("memory_read"):
+                memory_reads_count += 1
+            if ev.metadata.get("memory_write"):
+                memory_writes_count += 1
+            if ev.metadata.get("memory_write_blocked") or ev.metadata.get("memory_blocked"):
+                memory_blocked_writes_count += 1
 
         if ev.event_type == "SubagentStart":
             nb.invocations += 1
@@ -259,6 +270,14 @@ def analyze_trajectory_and_topology(
         bottleneck_warnings.append(
             f"Runtime hook guardrail blocked {topology_violations_blocked} out-of-policy tool/handoff attempt(s)."
         )
+    if memory_blocked_writes_count > 0:
+        bottleneck_warnings.append(
+            f"Memory guardrail blocked {memory_blocked_writes_count} unauthorized write(s) to read-only memory stores."
+        )
+    if blueprint.has_memory_configuration() and total_tool_calls > 0 and memory_reads_count == 0:
+        bottleneck_warnings.append(
+            "Configured memory stores were never queried during execution (0 memory reads recorded)."
+        )
     if failed_tool_calls > 0:
         bottleneck_warnings.append(
             f"Observed {failed_tool_calls} failed tool execution(s) ({tool_retry_rate_pct}% failure rate)."
@@ -292,4 +311,7 @@ def analyze_trajectory_and_topology(
         per_node_breakdown=list(node_stats.values()),
         traversed_edges=traversed_edges,
         bottleneck_warnings=bottleneck_warnings,
+        memory_reads_count=memory_reads_count,
+        memory_writes_count=memory_writes_count,
+        memory_blocked_writes_count=memory_blocked_writes_count,
     )

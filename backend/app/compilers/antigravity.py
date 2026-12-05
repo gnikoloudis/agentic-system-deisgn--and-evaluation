@@ -19,9 +19,16 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from app.compilers.base import HarnessAdapter
-from app.compilers.hook_templates import generate_harness_eval_files
+from app.compilers.hook_templates import generate_harness_eval_bundle
 from app.config import settings
-from app.schemas.blueprint import AgentArchitecture, CompilationResult, CompiledFile, HarnessType
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    CompilationResult,
+    CompiledFile,
+    HarnessType,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
+)
 
 
 class AntigravityAdapter(HarnessAdapter):
@@ -52,10 +59,12 @@ class AntigravityAdapter(HarnessAdapter):
             render_subagent_system_prompt_body,
             resolve_compiled_mcp_registry,
             resolve_effective_skill_slug,
+            resolve_effective_skills_with_memory,
         )
 
         blueprint.normalize_topology_edges()
         registry = resolve_compiled_mcp_registry(blueprint)
+        effective_skills, _ = resolve_effective_skills_with_memory(blueprint)
         arch_id = blueprint.metadata.id
         plugin_prefix = f".agents/plugins/{arch_id}"
 
@@ -170,6 +179,48 @@ class AntigravityAdapter(HarnessAdapter):
             )
         )
 
+        # 3b. Dedicated Plugin Memory Rule (rules/MEMORY.md) when memory is configured
+        if blueprint.has_memory_configuration():
+            mem_lines: List[str] = [
+                f"# Memory Architecture Rules — {blueprint.metadata.name}",
+                "",
+                f"- **Context Compaction Threshold**: `{blueprint.orchestrator.budgets.context_compaction_threshold_pct}%`",
+                f"- **Auto-Generated Memory Skills**: `{'Enabled (/recall, /remember)' if blueprint.auto_generate_memory_skills else 'Disabled'}`",
+                "",
+            ]
+            if blueprint.memory_stores:
+                mem_lines.append("## Shared Memory Stores")
+                for store in blueprint.memory_stores:
+                    eff_p = resolve_effective_memory_path(store)
+                    loc = f"`{eff_p}`" if eff_p else (f"MCP `{store.mcp_server_id}`" if store.mcp_server_id else f"native `{store.native_scope or 'project'}`")
+                    mem_lines.append(
+                        f"- **`{store.id}`** (`{store.backend}`, `{store.kind}`, `{store.lifetime}`): {loc} "
+                        f"| flush_on_compact=`{store.flush_on_compact}` | flush_on_stop=`{store.flush_on_stop}` | track_in_git=`{store.track_in_git}`"
+                    )
+                    if store.description.strip():
+                        mem_lines.append(f"  - {store.description.strip()}")
+                mem_lines.append("")
+
+            mem_lines.append("## Agent Memory Permissions & Private Stores")
+            for ag in (blueprint.orchestrator, *blueprint.subagents):
+                bindings = effective_memory_bindings_for_agent(blueprint, ag.id)
+                if not bindings and not ag.native_memory_scope:
+                    continue
+                mem_lines.append(f"### `{ag.id}`")
+                if ag.native_memory_scope:
+                    mem_lines.append(f"- Native scope: `{ag.native_memory_scope}`")
+                for b in bindings:
+                    scope_tag = "private" if b.is_private else "shared"
+                    loc = f"`{b.resolved_path}`" if b.resolved_path else b.store.backend
+                    mem_lines.append(f"- `{b.store.id}` (`{b.access}`, {scope_tag}) -> {loc}")
+            files.append(
+                CompiledFile(
+                    relative_path=f"{plugin_prefix}/rules/MEMORY.md",
+                    content="\n".join(mem_lines).rstrip() + "\n",
+                    description=f"Antigravity plugin memory access rules for `{arch_id}`",
+                )
+            )
+
         # 4. Subagents -> .agents/plugins/<arch_id>/agents/<id>.md
         for sa in blueprint.subagents:
             model_tier = self.resolve_agent_model(sa)
@@ -205,7 +256,7 @@ class AntigravityAdapter(HarnessAdapter):
             )
 
         # 5. Blueprint Skills -> .agents/plugins/<arch_id>/skills/<slug>/**
-        for sk in blueprint.skills:
+        for sk in effective_skills:
             slug = resolve_effective_skill_slug(sk)
             bundle_files, _ = load_skill_bundle_files(sk, f"{plugin_prefix}/skills/{slug}")
             files.extend(bundle_files)
@@ -236,8 +287,8 @@ class AntigravityAdapter(HarnessAdapter):
             ", ".join(f"`{sa.id}`" for sa in blueprint.subagents) if blueprint.subagents else "*none (solo orchestrator)*"
         )
         skill_list_str = (
-            ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in blueprint.skills)
-            if blueprint.skills
+            ", ".join(f"`/{resolve_effective_skill_slug(sk)}`" for sk in effective_skills)
+            if effective_skills
             else "*none*"
         )
 
@@ -372,7 +423,9 @@ class AntigravityAdapter(HarnessAdapter):
         # 8. Runtime topology state machine & telemetry emitter -> `.harness-eval/*` (workspace root)
         # AND `{plugin_prefix}/.harness-eval/*` for runtime hook files so hook commands resolve regardless of CWD
         # (keeping `.harness-eval/blackboard.md` in a single canonical workspace location)
-        eval_files = generate_harness_eval_files(blueprint, "antigravity", run_id, server_url)
+        eval_files, memory_excludes = generate_harness_eval_bundle(
+            blueprint, "antigravity", run_id, server_url
+        )
         files.extend(eval_files)
         runtime_hook_paths = {
             ".harness-eval/hook_runner.py",
@@ -406,4 +459,5 @@ class AntigravityAdapter(HarnessAdapter):
                 f"Generated {len(blueprint.subagents)} subagent definition(s) under {plugin_prefix}/agents/",
                 f"Generated native plugin manifest in {plugin_prefix}/plugin.json + skills",
             ],
+            memory_excludes=memory_excludes,
         )

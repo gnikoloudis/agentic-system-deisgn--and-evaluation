@@ -16,6 +16,40 @@ export interface ExecutionBudgets {
   context_compaction_threshold_pct: number;
 }
 
+export type MemoryBackend = "file" | "native" | "mcp";
+export type MemoryKind = "semantic" | "episodic" | "working" | "procedural";
+export type MemoryLifetime = "persistent" | "session";
+export type MemoryAccessMode = "read" | "read_write";
+export type MemoryFileFormat = "markdown" | "json";
+export type NativeMemoryScope = "project" | "user" | "local";
+
+export interface MemoryStoreSpec {
+  id: string;
+  name: string;
+  description: string;
+  backend: MemoryBackend;
+  kind: MemoryKind;
+  lifetime: MemoryLifetime;
+  path?: string | null;
+  format: MemoryFileFormat;
+  track_in_git: boolean;
+  seed_content: string;
+  native_scope?: NativeMemoryScope | null;
+  auto_memory_enabled?: boolean | null;
+  mcp_server_id?: string | null;
+  max_entries?: number | null;
+  retention_policy?: string | null;
+  flush_on_compact: boolean;
+  flush_on_stop: boolean;
+  auto_generate_skills: boolean;
+}
+
+export interface AgentMemoryBinding {
+  memory_id: string;
+  access: MemoryAccessMode;
+  instructions: string;
+}
+
 export interface OrchestratorSpec {
   id: string;
   name: string;
@@ -26,6 +60,9 @@ export interface OrchestratorSpec {
   tools: string[];
   mcp_servers?: string[];
   embedded_mcp_servers?: MCPServerSpec[];
+  memory_access?: AgentMemoryBinding[];
+  private_memory?: MemoryStoreSpec[];
+  native_memory_scope?: NativeMemoryScope | null;
   permissions: AgentPermissions;
   budgets: ExecutionBudgets;
 }
@@ -51,6 +88,9 @@ export interface SubagentSpec {
   tools: string[];
   mcp_servers?: string[];
   embedded_mcp_servers?: MCPServerSpec[];
+  memory_access?: AgentMemoryBinding[];
+  private_memory?: MemoryStoreSpec[];
+  native_memory_scope?: NativeMemoryScope | null;
   permissions: AgentPermissions;
   max_turns: number;
 }
@@ -234,6 +274,8 @@ export interface AgentArchitecture {
   commands?: CommandSpec[];
   hooks: HookSpec[];
   mcp_servers: MCPServerSpec[];
+  memory_stores?: MemoryStoreSpec[];
+  auto_generate_memory_skills?: boolean;
   topology: TopologySpec;
   visual_layout: {
     nodes: Record<string, { x: number; y: number }>;
@@ -245,6 +287,7 @@ export interface CompiledFile {
   content: string;
   description: string;
   executable: boolean;
+  preserve_if_exists?: boolean;
 }
 
 export interface CompilationResult {
@@ -255,12 +298,26 @@ export interface CompilationResult {
   cli_preview_command: string;
   interactive_launch_command: string;
   notes: string[];
+  memory_excludes?: string[];
 }
+
+export type VerificationCheckType =
+  | "command_exit_code"
+  | "pytest_pass"
+  | "file_exists"
+  | "file_contains_regex"
+  | "file_not_contains_regex"
+  | "git_diff_contains"
+  | "git_diff_max_lines"
+  | "user_story_invest_check"
+  | "markdown_sections_present"
+  | "mermaid_diagram_valid"
+  | "memory_updated";
 
 export interface VerificationCheck {
   id: string;
   name: string;
-  type: string;
+  type: VerificationCheckType;
   command?: string | null;
   target_path?: string | null;
   pattern?: string | null;
@@ -295,6 +352,7 @@ export interface TelemetryEvent {
     | "PostToolUse"
     | "TopologyViolation"
     | "SubagentStop"
+    | "PreCompact"
     | "SessionStop"
     | "AssistantThinking"
     | "AssistantMessage"
@@ -366,6 +424,9 @@ export interface TrajectoryMetrics {
   per_node_breakdown: NodeMetricsBreakdown[];
   traversed_edges: Array<{ source: string; target: string; timestamp: string; message: string }>;
   bottleneck_warnings: string[];
+  memory_reads_count?: number;
+  memory_writes_count?: number;
+  memory_blocked_writes_count?: number;
 }
 
 export interface JudgeDimensionScore {

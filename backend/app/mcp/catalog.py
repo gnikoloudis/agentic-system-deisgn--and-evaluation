@@ -80,6 +80,30 @@ MCP_PRESETS: Dict[str, MCPServerSpec] = {
         args=["-y", "@modelcontextprotocol/server-filesystem", "."],
         env={},
     ),
+    "memory-kg": MCPServerSpec(
+        id="memory-kg",
+        description="Knowledge Graph Memory Server. Persists entities, relations, and semantic observations across sessions.",
+        transport="stdio",
+        command="npx",
+        args=["-y", "@modelcontextprotocol/server-memory"],
+        env={},
+    ),
+    "memory-sqlite": MCPServerSpec(
+        id="memory-sqlite",
+        description="SQLite Persistent Memory Server. Stores structured episodic logs and architectural state in local SQLite.",
+        transport="stdio",
+        command="uvx",
+        args=["mcp-server-sqlite", "--db-path", ".harness-eval/memory.db"],
+        env={},
+    ),
+    "memory-mem0": MCPServerSpec(
+        id="memory-mem0",
+        description="Mem0 Vector Memory Server. Semantic recall and long-term cross-session memory retrieval.",
+        transport="stdio",
+        command="uvx",
+        args=["mem0-mcp-server"],
+        env={"MEM0_API_KEY": ""},
+    ),
 }
 
 

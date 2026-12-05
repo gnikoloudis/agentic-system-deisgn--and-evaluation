@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 from pydantic import Field
 
 from app.compilers.base import (
+    AUTO_MEMORY_SKILL_MARKER,
     DEFAULT_MODEL_TIER_MAP,
     _IGNORED_SKILL_DIRS,
     _parse_skill_frontmatter,
@@ -19,6 +20,7 @@ from app.config import ROOT_DIR
 from app.db.storage import blueprint_to_yaml, get_blueprint, save_blueprint
 from app.schemas.blueprint import (
     AgentArchitecture,
+    AgentMemoryBinding,
     AgentPermissions,
     BlueprintMetadata,
     CANONICAL_TOPOLOGY_PATTERNS,
@@ -28,6 +30,7 @@ from app.schemas.blueprint import (
     HookSpec,
     LEGACY_TOPOLOGY_PATTERNS,
     MCPServerSpec,
+    MemoryStoreSpec,
     NodePosition,
     OrchestratorSpec,
     PatternConfig,
@@ -38,6 +41,7 @@ from app.schemas.blueprint import (
     TopologyPattern,
     TopologySpec,
     VisualLayout,
+    resolve_effective_memory_path,
     validate_safe_slug_id,
 )
 from app.utils.unicode import (
@@ -268,14 +272,14 @@ def _iter_non_fenced_lines(text: str) -> List[tuple[int, str, bool]]:
 
 
 def _split_top_level_contract_sections(text: str) -> tuple[str, Dict[str, str]]:
-    """Split HarnessForge routing contract into preamble + numbered sections {1, 2, 3, 4, 5, 5b, 6, 6b}."""
+    """Split HarnessForge routing contract into preamble + numbered sections {1, 2, 3, 4, 5, 5b, 6, 6b, 6c}."""
     lines = text.splitlines()
     annotated = _iter_non_fenced_lines(text)
     section_starts: List[tuple[int, str]] = []
     for idx, line, in_fence in annotated:
         if in_fence:
             continue
-        m = re.match(r"^##\s+(1|2|3|4|5b|5|6b|6)\.\s+", line.strip())
+        m = re.match(r"^##\s+(1|2|3|4|5b|5|6c|6b|6)\.\s+", line.strip())
         if m:
             section_starts.append((idx, m.group(1)))
 
@@ -579,6 +583,19 @@ def _parse_pattern_protocol_section(pattern: str, section4_body: str) -> Pattern
 def _parse_routing_contract_markdown(raw_md: str, harness: str) -> Dict[str, Any]:
     """Parse HarnessForge routing contract (CLAUDE.md / GEMINI.md / AGENTS.md / rules/AGENTS.md)."""
     cleaned_no_appendix, agy_define_subagents = _extract_agy_registration_appendix(raw_md)
+    claude_memory_imports: List[str] = []
+    m_imp = re.search(
+        r"\r?\n*<!--\s*HarnessForge Memory Imports\s*-->\s*\r?\n([\s\S]*)$",
+        cleaned_no_appendix,
+    )
+    if m_imp:
+        for line in m_imp.group(1).splitlines():
+            s = line.strip()
+            if s.startswith("@") and len(s) > 1:
+                imp_path = s[1:].strip().replace("\\", "/")
+                if imp_path and imp_path not in claude_memory_imports:
+                    claude_memory_imports.append(imp_path)
+        cleaned_no_appendix = cleaned_no_appendix[: m_imp.start()].rstrip()
     preamble, sections = _split_top_level_contract_sections(cleaned_no_appendix)
 
     result: Dict[str, Any] = {
@@ -595,6 +612,10 @@ def _parse_routing_contract_markdown(raw_md: str, harness: str) -> Dict[str, Any
         "hooks": [],
         "mcp_scopes": {},
         "agy_define_subagents": agy_define_subagents,
+        "claude_memory_imports": claude_memory_imports,
+        "memory_stores": [],
+        "agent_memory_bindings": {},
+        "auto_generate_memory_skills": False,
         "raw_clean_markdown": cleaned_no_appendix.strip(),
     }
 
@@ -695,6 +716,9 @@ def _parse_routing_contract_markdown(raw_md: str, harness: str) -> Dict[str, Any
         m_to = re.search(r"-\s+\*\*Timeout\*\*:\s*`(\d+)s`", sec2)
         if m_to:
             budgets["timeout_seconds"] = int(m_to.group(1))
+        m_cc = re.search(r"-\s+\*\*Context Compaction Threshold\*\*:\s*`(\d+)%`", sec2)
+        if m_cc:
+            budgets["context_compaction_threshold_pct"] = max(20, min(99, int(m_cc.group(1))))
         m_w = re.search(r"-\s+\*\*Orchestrator Direct File Write Allowed\*\*:\s*`(True|False)`", sec2)
         if m_w:
             perms["allow_write"] = _parse_bool_str(m_w.group(1), True)
@@ -920,6 +944,73 @@ def _parse_routing_contract_markdown(raw_md: str, harness: str) -> Dict[str, Any
                 "description": desc_val,
             }
 
+    # Section 6c: Memory Architecture (heuristic recovery if topology_config.json absent)
+    sec6c = sections.get("6c", "")
+    if sec6c:
+        if "Auto-Generated Memory Skills**: Enabled" in sec6c:
+            result["auto_generate_memory_skills"] = True
+        mem_re = re.compile(
+            r"^-\s+\*\*`([^`]+)`\*\*\s*\(`(file|native|mcp)`,\s*`(semantic|episodic|working|procedural)`,\s*`(persistent|session)`\)"
+            r"(?:\s*\(([^)]*)\))?"
+            r"(?:\s*\[([^\]]*)\])?"
+            r"(?:\s*(?:—|--|-)\s*(.*?))?"
+            r"\s*\|\s*\*\*Assigned to\*\*:\s*(.*)$"
+        )
+        for line in sec6c.splitlines():
+            m_mem = mem_re.match(line.strip())
+            if not m_mem:
+                continue
+            mid = m_mem.group(1).strip()
+            backend = m_mem.group(2).strip()
+            kind = m_mem.group(3).strip()
+            lifetime = m_mem.group(4).strip()
+            loc_raw = (m_mem.group(5) or "").strip()
+            flags_raw = (m_mem.group(6) or "").strip()
+            desc_val = (m_mem.group(7) or "").strip()
+            assigned_raw = (m_mem.group(8) or "").strip()
+
+            path_val: Optional[str] = None
+            native_scope: Optional[str] = None
+            mcp_srv_id: Optional[str] = None
+            if loc_raw:
+                m_p = re.search(r"path:\s*`([^`]+)`", loc_raw)
+                if m_p:
+                    path_val = m_p.group(1).strip()
+                m_sc = re.search(r"scope:\s*`([^`]+)`", loc_raw)
+                if m_sc:
+                    native_scope = m_sc.group(1).strip()
+                m_mc = re.search(r"mcp:\s*`([^`]+)`", loc_raw)
+                if m_mc:
+                    mcp_srv_id = m_mc.group(1).strip()
+
+            flush_compact = "flush_on_compact=True" in flags_raw
+            flush_stop = "flush_on_stop=True" in flags_raw
+            track_git = "track_in_git=True" in flags_raw
+            try:
+                result["memory_stores"].append(
+                    MemoryStoreSpec(
+                        id=mid,
+                        name=mid,
+                        description=desc_val,
+                        backend=backend,  # type: ignore[arg-type]
+                        kind=kind,  # type: ignore[arg-type]
+                        lifetime=lifetime,  # type: ignore[arg-type]
+                        path=path_val,
+                        format="json" if (path_val and path_val.endswith(".json")) else "markdown",
+                        track_in_git=track_git,
+                        native_scope=native_scope,  # type: ignore[arg-type]
+                        mcp_server_id=mcp_srv_id,
+                        flush_on_compact=flush_compact,
+                        flush_on_stop=flush_stop,
+                    )
+                )
+            except Exception:
+                continue
+            for ag_id, acc in re.findall(r"`([^`]+)`\s*\(`(read|read_write)`\)", assigned_raw):
+                result["agent_memory_bindings"].setdefault(ag_id, []).append(
+                    AgentMemoryBinding(memory_id=mid, access=acc)  # type: ignore[arg-type]
+                )
+
     return result
 
 
@@ -942,6 +1033,7 @@ def _extract_subagent_body_sections(raw_body: str, fallback_id: str) -> Dict[str
         "Agent Runtime Specification",
         "Assigned Skills",
         "Assigned MCP Servers",
+        "Memory Access",
     }
     body_lines = cleaned.splitlines()
     annotated = _iter_non_fenced_lines(cleaned)
@@ -1857,6 +1949,13 @@ def _build_non_overlapping_layout(bp: AgentArchitecture) -> VisualLayout:
         # Independent MCPs live in visual_layout.nodes (embedded_mcp_servers are NEVER placed here)
         nodes[f"mcp:{srv.id}"] = NodePosition(x=right_x + col * 280.0, y=mcp_start_y + row * 140.0)
 
+    mcp_rows = min(4, len(bp.mcp_servers))
+    mem_start_y = mcp_start_y + mcp_rows * 140.0 + (40.0 if bp.mcp_servers else 0.0)
+    for idx, mem in enumerate(bp.memory_stores):
+        col = idx // 4
+        row = idx % 4
+        nodes[f"memory:{mem.id}"] = NodePosition(x=right_x + col * 280.0, y=mem_start_y + row * 140.0)
+
     return VisualLayout(nodes=nodes)
 
 
@@ -2005,11 +2104,14 @@ def _parse_claude_code_directory(
 
     settings_hooks: List[HookSpec] = []
     settings_perms: Optional[AgentPermissions] = None
+    claude_auto_memory_enabled: Optional[bool] = None
     for s_rel in (".claude/settings.local.json", ".claude/settings.json"):
         s_path = root / s_rel
         if s_path.is_file():
             discovered_files.append(_to_posix_rel(s_path, root))
             s_data = _parse_json_safe(s_path, warnings, root=root)
+            if isinstance(s_data, dict) and isinstance(s_data.get("autoMemoryEnabled"), bool) and claude_auto_memory_enabled is None:
+                claude_auto_memory_enabled = bool(s_data["autoMemoryEnabled"])
             h_list, p_obj, _ = _extract_claude_settings_hooks_and_perms(s_data, warnings)
             settings_hooks.extend(h_list)
             if settings_perms is None and p_obj is not None:
@@ -2176,6 +2278,8 @@ def _parse_claude_code_directory(
                 skill_edges.append((sa_id, sk_slug))
 
             sa_prompt = body_info["system_prompt"] or f"Execute tasks assigned to {sa_name}."
+            raw_fm_mem = str(meta.get("memory") or "").strip().lower()
+            sa_native_scope: Optional[str] = raw_fm_mem if raw_fm_mem in ("project", "user", "local") else None
             subagents.append(
                 SubagentSpec(
                     id=sa_id,
@@ -2187,6 +2291,7 @@ def _parse_claude_code_directory(
                     system_prompt=sa_prompt,
                     tools=list(sa_tools),
                     mcp_servers=sa_shared,
+                    native_memory_scope=sa_native_scope,  # type: ignore[arg-type]
                     permissions=AgentPermissions(
                         allow_shell=bool(allow_shell),
                         allow_write=bool(allow_write),
@@ -2314,6 +2419,53 @@ def _parse_claude_code_directory(
             hooks.append(sh)
             seen_hk_ids.add(sh.id)
 
+    # Heuristic memory discovery for Claude Code directories
+    heuristic_mem_stores: List[MemoryStoreSpec] = list(contract.get("memory_stores", []))
+    heuristic_agent_bindings: Dict[str, List[AgentMemoryBinding]] = {
+        k: list(v) for k, v in (contract.get("agent_memory_bindings", {}) or {}).items()
+    }
+    known_paths = {
+        resolve_effective_memory_path(m)
+        for m in heuristic_mem_stores
+        if resolve_effective_memory_path(m)
+    }
+    known_mem_ids = {m.id for m in heuristic_mem_stores}
+    claude_mem_candidates: List[str] = list(contract.get("claude_memory_imports", []))
+    for rel_cand in ("MEMORY.md", "CLAUDE.local.md", ".claude/MEMORY.md"):
+        if (root / rel_cand).is_file():
+            discovered_files.append(rel_cand)
+            if rel_cand not in claude_mem_candidates:
+                claude_mem_candidates.append(rel_cand)
+    for rel_cand in claude_mem_candidates:
+        if rel_cand in known_paths:
+            continue
+        base_id = _slugify_skill_id(Path(rel_cand).stem or "memory")
+        cand_id = base_id
+        suffix = 2
+        while cand_id in known_mem_ids:
+            cand_id = f"{base_id}_{suffix}"
+            suffix += 1
+        known_mem_ids.add(cand_id)
+        known_paths.add(rel_cand)
+        heuristic_mem_stores.append(
+            MemoryStoreSpec(
+                id=cand_id,
+                name=Path(rel_cand).name,
+                description=f"Imported Claude Code memory file `{rel_cand}`",
+                backend="file",
+                kind="semantic",
+                lifetime="persistent",
+                path=rel_cand,
+                format="json" if rel_cand.endswith(".json") else "markdown",
+                auto_memory_enabled=claude_auto_memory_enabled,
+            )
+        )
+        heuristic_agent_bindings.setdefault(orch_id, []).append(
+            AgentMemoryBinding(memory_id=cand_id, access="read_write")
+        )
+    if claude_auto_memory_enabled and orchestrator.native_memory_scope is None:
+        orchestrator.native_memory_scope = "project"
+
     return {
         "metadata": contract.get("metadata", {}),
         "fallback_description": _extract_first_summary_line(claude_raw),
@@ -2328,6 +2480,8 @@ def _parse_claude_code_directory(
         "skill_edges": skill_edges,
         "agent_shared_hints": agent_shared_hints,
         "agent_embedded_hints": agent_embedded_hints,
+        "memory_stores": heuristic_mem_stores,
+        "agent_memory_bindings": heuristic_agent_bindings,
         "has_hooks_or_runtime": bool(hooks) or (root / ".harness-eval" / "hook_runner.py").is_file(),
     }
 
@@ -2579,6 +2733,8 @@ def _parse_antigravity_directory(
                 skill_edges.append((sa_id, sk_slug))
 
             sa_prompt = body_info["system_prompt"] or f"Execute tasks assigned to {sa_name}."
+            raw_fm_mem = str(meta.get("memory") or "").strip().lower()
+            sa_native_scope: Optional[str] = raw_fm_mem if raw_fm_mem in ("project", "user", "local") else None
             subagents.append(
                 SubagentSpec(
                     id=sa_id,
@@ -2590,6 +2746,7 @@ def _parse_antigravity_directory(
                     system_prompt=sa_prompt,
                     tools=list(sa_tools),
                     mcp_servers=sa_shared,
+                    native_memory_scope=sa_native_scope,  # type: ignore[arg-type]
                     permissions=AgentPermissions(
                         allow_shell=bool(allow_shell),
                         allow_write=bool(allow_write),
@@ -2771,6 +2928,56 @@ def _parse_antigravity_directory(
         if selected_plugin.description:
             meta_out.setdefault("description", selected_plugin.description)
 
+    # Heuristic memory discovery for Antigravity directories (rules/MEMORY.md, .agents/memory/*, root MEMORY.md)
+    heuristic_mem_stores: List[MemoryStoreSpec] = list(contract.get("memory_stores", []))
+    heuristic_agent_bindings: Dict[str, List[AgentMemoryBinding]] = {
+        k: list(v) for k, v in (contract.get("agent_memory_bindings", {}) or {}).items()
+    }
+    if plugin_root is not None and (plugin_root / "rules" / "MEMORY.md").is_file():
+        discovered_files.append(_to_posix_rel(plugin_root / "rules" / "MEMORY.md", root))
+    known_paths = {
+        resolve_effective_memory_path(m)
+        for m in heuristic_mem_stores
+        if resolve_effective_memory_path(m)
+    }
+    known_mem_ids = {m.id for m in heuristic_mem_stores}
+    agy_mem_paths: List[str] = []
+    if (root / "MEMORY.md").is_file():
+        discovered_files.append("MEMORY.md")
+        agy_mem_paths.append("MEMORY.md")
+    if (root / ".agents" / "memory").is_dir():
+        for mf in sorted((root / ".agents" / "memory").iterdir(), key=lambda p: p.name.lower()):
+            if mf.is_file() and mf.suffix.lower() in (".md", ".json"):
+                rel_m = _to_posix_rel(mf, root)
+                discovered_files.append(rel_m)
+                agy_mem_paths.append(rel_m)
+    for rel_cand in agy_mem_paths:
+        if rel_cand in known_paths:
+            continue
+        base_id = _slugify_skill_id(Path(rel_cand).stem or "memory")
+        cand_id = base_id
+        suffix = 2
+        while cand_id in known_mem_ids:
+            cand_id = f"{base_id}_{suffix}"
+            suffix += 1
+        known_mem_ids.add(cand_id)
+        known_paths.add(rel_cand)
+        heuristic_mem_stores.append(
+            MemoryStoreSpec(
+                id=cand_id,
+                name=Path(rel_cand).name,
+                description=f"Imported Antigravity memory file `{rel_cand}`",
+                backend="file",
+                kind="semantic",
+                lifetime="persistent",
+                path=rel_cand,
+                format="json" if rel_cand.endswith(".json") else "markdown",
+            )
+        )
+        heuristic_agent_bindings.setdefault(orch_id, []).append(
+            AgentMemoryBinding(memory_id=cand_id, access="read_write")
+        )
+
     return {
         "metadata": meta_out,
         "fallback_description": (selected_plugin.description if selected_plugin else "") or _extract_first_summary_line(plugin_rules_raw or gemini_raw),
@@ -2785,6 +2992,8 @@ def _parse_antigravity_directory(
         "skill_edges": skill_edges,
         "agent_shared_hints": agent_shared_hints,
         "agent_embedded_hints": agent_embedded_hints,
+        "memory_stores": heuristic_mem_stores,
+        "agent_memory_bindings": heuristic_agent_bindings,
         "has_hooks_or_runtime": bool(hooks)
         or (root / ".harness-eval" / "hook_runner.py").is_file()
         or (plugin_root is not None and (plugin_root / ".harness-eval" / "hook_runner.py").is_file()),
@@ -3201,6 +3410,56 @@ def _parse_opencode_directory(
 
     mcp_specs = _extract_mcp_map_from_json(oc_data, warnings, "opencode.json", is_opencode=True)
 
+    # Heuristic memory discovery for OpenCode directories (`opencode.json["instructions"]` beyond AGENTS.md, or MEMORY.md)
+    heuristic_mem_stores: List[MemoryStoreSpec] = list(contract.get("memory_stores", []))
+    heuristic_agent_bindings: Dict[str, List[AgentMemoryBinding]] = {
+        k: list(v) for k, v in (contract.get("agent_memory_bindings", {}) or {}).items()
+    }
+    known_paths = {
+        resolve_effective_memory_path(m)
+        for m in heuristic_mem_stores
+        if resolve_effective_memory_path(m)
+    }
+    known_mem_ids = {m.id for m in heuristic_mem_stores}
+    oc_instructions = oc_data.get("instructions") if isinstance(oc_data, dict) else []
+    oc_mem_cands: List[str] = []
+    if isinstance(oc_instructions, list):
+        for item in oc_instructions:
+            if isinstance(item, str) and item.strip():
+                norm_i = re.sub(r"^(?:\./)+", "", item.strip().replace("\\", "/"))
+                if norm_i.lower() != "agents.md":
+                    oc_mem_cands.append(norm_i)
+    if (root / "MEMORY.md").is_file():
+        discovered_files.append("MEMORY.md")
+        if "MEMORY.md" not in oc_mem_cands:
+            oc_mem_cands.append("MEMORY.md")
+    for rel_cand in oc_mem_cands:
+        if rel_cand in known_paths:
+            continue
+        base_id = _slugify_skill_id(Path(rel_cand).stem or "memory")
+        cand_id = base_id
+        suffix = 2
+        while cand_id in known_mem_ids:
+            cand_id = f"{base_id}_{suffix}"
+            suffix += 1
+        known_mem_ids.add(cand_id)
+        known_paths.add(rel_cand)
+        heuristic_mem_stores.append(
+            MemoryStoreSpec(
+                id=cand_id,
+                name=Path(rel_cand).name,
+                description=f"Imported OpenCode instruction/memory file `{rel_cand}`",
+                backend="file",
+                kind="semantic",
+                lifetime="persistent",
+                path=rel_cand,
+                format="json" if rel_cand.endswith(".json") else "markdown",
+            )
+        )
+        heuristic_agent_bindings.setdefault(orch_id, []).append(
+            AgentMemoryBinding(memory_id=cand_id, access="read_write")
+        )
+
     return {
         "metadata": contract.get("metadata", {}),
         "fallback_description": _extract_first_summary_line(agents_md_raw),
@@ -3215,6 +3474,8 @@ def _parse_opencode_directory(
         "skill_edges": skill_edges,
         "agent_shared_hints": agent_shared_hints,
         "agent_embedded_hints": agent_embedded_hints,
+        "memory_stores": heuristic_mem_stores,
+        "agent_memory_bindings": heuristic_agent_bindings,
         "has_hooks_or_runtime": bool(contract.get("hooks"))
         or (root / ".harness-eval" / "hook_runner.py").is_file()
         or (root / ".opencode" / "plugin" / "harness_eval_telemetry.ts").is_file(),
@@ -3298,8 +3559,8 @@ def _apply_topology_config_fast_path(
     orchestrator: OrchestratorSpec,
     subagents: List[SubagentSpec],
     skill_edges: List[TopologyEdge],
-) -> tuple[TopologySpec, List[HookSpec], str]:
-    """Restore exact topology, pattern_config, enforcement_mode, permissions, edges, and hooks from topology_config.json."""
+) -> tuple[TopologySpec, List[HookSpec], str, List[MemoryStoreSpec], bool]:
+    """Restore exact topology, pattern_config, enforcement_mode, permissions, edges, hooks, and memory from topology_config.json."""
     tc_orch = tc.get("orchestrator") if isinstance(tc.get("orchestrator"), dict) else {}
     if tc_orch:
         orchestrator.permissions = AgentPermissions(
@@ -3309,6 +3570,12 @@ def _apply_topology_config_fast_path(
             allowed_commands=list(tc_orch.get("allowed_commands") or []),
             blocked_commands=list(tc_orch.get("blocked_commands") or []),
         )
+    if tc.get("context_compaction_threshold_pct") is not None:
+        try:
+            pct_val = int(tc["context_compaction_threshold_pct"])
+            orchestrator.budgets.context_compaction_threshold_pct = max(20, min(99, pct_val))
+        except Exception:
+            pass
 
     tc_subs = tc.get("subagents") if isinstance(tc.get("subagents"), dict) else {}
     for sa in subagents:
@@ -3364,6 +3631,42 @@ def _apply_topology_config_fast_path(
             except Exception:
                 continue
 
+    tc_memory_stores: List[MemoryStoreSpec] = []
+    for raw_m in tc.get("memory_stores") or []:
+        if isinstance(raw_m, dict):
+            try:
+                tc_memory_stores.append(MemoryStoreSpec.model_validate(raw_m))
+            except Exception:
+                continue
+    tc_auto_gen = bool(tc.get("auto_generate_memory_skills", False))
+
+    tc_agent_mems = tc.get("agent_memories") if isinstance(tc.get("agent_memories"), dict) else {}
+    for ag in (orchestrator, *subagents):
+        am = tc_agent_mems.get(ag.id)
+        if not isinstance(am, dict):
+            continue
+        raw_scope = am.get("native_memory_scope")
+        if raw_scope in ("project", "user", "local"):
+            ag.native_memory_scope = raw_scope  # type: ignore[assignment]
+        restored_bindings: List[AgentMemoryBinding] = []
+        for raw_b in am.get("memory_access") or []:
+            if isinstance(raw_b, dict):
+                try:
+                    restored_bindings.append(AgentMemoryBinding.model_validate(raw_b))
+                except Exception:
+                    continue
+        if restored_bindings:
+            ag.memory_access = restored_bindings
+        restored_privs: List[MemoryStoreSpec] = []
+        for raw_p in am.get("private_memory") or []:
+            if isinstance(raw_p, dict):
+                try:
+                    restored_privs.append(MemoryStoreSpec.model_validate(raw_p))
+                except Exception:
+                    continue
+        if restored_privs:
+            ag.private_memory = restored_privs
+
     topo = TopologySpec(
         pattern=pattern,
         enforcement_mode=enforcement_mode,
@@ -3372,7 +3675,7 @@ def _apply_topology_config_fast_path(
         pattern_config=pattern_cfg,
     )
     reason = f"Restored losslessly from `{tc_rel_path}` (pattern: `{pattern}`, enforcement: `{enforcement_mode}`)."
-    return topo, hooks, reason
+    return topo, hooks, reason, tc_memory_stores, tc_auto_gen
 
 
 def preview_import_directory(
@@ -3520,9 +3823,21 @@ def preview_import_directory(
     )
     warnings.extend(mcp_warnings)
 
+    # Strip synthesized auto-memory skills (`<!-- harnessforge:auto-memory-skill -->`) so re-import stays lossless
+    stripped_auto_skill_ids: set[str] = set()
+    kept_skills: List[SkillSpec] = []
+    for sk in skills:
+        if AUTO_MEMORY_SKILL_MARKER in (sk.instructions or ""):
+            stripped_auto_skill_ids.add(sk.id)
+        else:
+            kept_skills.append(sk)
+    skills = kept_skills
+
     # Ensure every skill referenced in skill_edges exists in skills (recover from Section 5 / agent hints if missing)
     skills_by_id = {sk.id: sk for sk in skills}
     for _, sk_slug in raw_skill_edges:
+        if sk_slug in stripped_auto_skill_ids:
+            continue
         if sk_slug not in skills_by_id:
             sk_meta = contract.get("skills_meta", {}).get(sk_slug, {})
             if sk_meta or not (sk_slug in _BUILTIN_HARNESSFORGE_SKILLS):
@@ -3538,6 +3853,8 @@ def preview_import_directory(
     skill_binding_edges: List[TopologyEdge] = []
     seen_skill_pairs: set[tuple[str, str]] = set()
     for ag_id, sk_slug in raw_skill_edges:
+        if sk_slug in stripped_auto_skill_ids:
+            continue
         if sk_slug in skills_by_id and (ag_id, sk_slug) not in seen_skill_pairs:
             seen_skill_pairs.add((ag_id, sk_slug))
             skill_binding_edges.append(
@@ -3566,15 +3883,19 @@ def preview_import_directory(
         subagents.sort(key=lambda sa: (rank.get(sa.id, len(rank)), sa.id.lower()))
 
     used_topology_config = False
+    imported_memory_stores: List[MemoryStoreSpec] = []
+    imported_auto_memory_skills = False
     if tc_data is not None and tc_rel_path is not None:
         discovered_files.append(tc_rel_path)
         used_topology_config = True
-        topology, tc_hooks, inferred_reason = _apply_topology_config_fast_path(
-            tc=tc_data,
-            tc_rel_path=tc_rel_path,
-            orchestrator=orchestrator,
-            subagents=subagents,
-            skill_edges=skill_binding_edges,
+        topology, tc_hooks, inferred_reason, imported_memory_stores, imported_auto_memory_skills = (
+            _apply_topology_config_fast_path(
+                tc=tc_data,
+                tc_rel_path=tc_rel_path,
+                orchestrator=orchestrator,
+                subagents=subagents,
+                skill_edges=skill_binding_edges,
+            )
         )
         if tc_hooks:
             hooks = tc_hooks
@@ -3606,6 +3927,57 @@ def preview_import_directory(
                 edges=[*inf_edges, *skill_binding_edges],
                 pattern_config=inf_cfg,
             )
+
+        imported_memory_stores = list(parsed.get("memory_stores") or [])
+        imported_auto_memory_skills = bool(
+            contract.get("auto_generate_memory_skills") or stripped_auto_skill_ids
+        )
+        agent_by_id = {ag.id: ag for ag in (orchestrator, *subagents)}
+        for ag_id, b_list in (parsed.get("agent_memory_bindings") or {}).items():
+            target_ag = agent_by_id.get(ag_id)
+            if target_ag is None:
+                continue
+            existing_mids = {b.memory_id for b in target_ag.memory_access}
+            for b in b_list:
+                if b.memory_id not in existing_mids:
+                    target_ag.memory_access.append(b)
+                    existing_mids.add(b.memory_id)
+
+        # Heuristic MCP memory detection (e.g., server-memory, memory-kg, mem0)
+        linked_mcp_ids = {m.mcp_server_id for m in imported_memory_stores if m.mcp_server_id}
+        known_mem_ids = {m.id for m in imported_memory_stores}
+        for srv in independent_mcps:
+            srv_args_lower = " ".join(str(a).lower() for a in (srv.args or []))
+            if (
+                srv.id not in linked_mcp_ids
+                and ("memory" in srv.id.lower() or "server-memory" in srv_args_lower or "mem0" in srv_args_lower)
+            ):
+                base_mid = _slugify_skill_id(f"{srv.id}_memory")
+                cand_mid = base_mid
+                suffix = 2
+                while cand_mid in known_mem_ids:
+                    cand_mid = f"{base_mid}_{suffix}"
+                    suffix += 1
+                known_mem_ids.add(cand_mid)
+                linked_mcp_ids.add(srv.id)
+                imported_memory_stores.append(
+                    MemoryStoreSpec(
+                        id=cand_mid,
+                        name=f"{srv.id} Memory",
+                        description=srv.description or f"MCP-backed memory store via `{srv.id}`",
+                        backend="mcp",
+                        kind="semantic",
+                        lifetime="persistent",
+                        mcp_server_id=srv.id,
+                    )
+                )
+                assigned_any = False
+                for ag in (orchestrator, *subagents):
+                    if srv.id in ag.mcp_servers:
+                        ag.memory_access.append(AgentMemoryBinding(memory_id=cand_mid, access="read_write"))
+                        assigned_any = True
+                if not assigned_any:
+                    orchestrator.memory_access.append(AgentMemoryBinding(memory_id=cand_mid, access="read_write"))
 
     # Blueprint metadata
     meta_parsed = parsed.get("metadata", {})
@@ -3649,6 +4021,8 @@ def preview_import_directory(
         commands=commands,
         hooks=hooks,
         mcp_servers=independent_mcps,
+        memory_stores=imported_memory_stores,
+        auto_generate_memory_skills=imported_auto_memory_skills,
         topology=topology,
     )
 

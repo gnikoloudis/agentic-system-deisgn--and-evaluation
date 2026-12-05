@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import Field, field_validator, model_validator
 
@@ -56,6 +57,13 @@ EdgeType = Literal[
     "artifact",
     "tool_signal",
 ]
+
+MemoryBackend = Literal["file", "native", "mcp"]
+MemoryKind = Literal["semantic", "episodic", "working", "procedural"]
+MemoryLifetime = Literal["persistent", "session"]
+MemoryAccessMode = Literal["read", "read_write"]
+MemoryFileFormat = Literal["markdown", "json"]
+NativeMemoryScope = Literal["project", "user", "local"]
 
 CANONICAL_TOPOLOGY_PATTERNS: tuple[str, ...] = (
     "orchestrator-workers",
@@ -160,6 +168,175 @@ def _dedup_and_validate_embedded_mcps(servers: List[MCPServerSpec]) -> List[MCPS
     return deduped
 
 
+def _validate_safe_relative_memory_path(v: Any) -> Optional[str]:
+    """Validate and normalize an optional project-relative path for a memory store."""
+    if v is None:
+        return None
+    cleaned = str(v).replace("\\", "/").strip()
+    if not cleaned:
+        return None
+    if (
+        "\x00" in cleaned
+        or cleaned.startswith("/")
+        or cleaned.startswith("~")
+        or bool(re.match(r"^[A-Za-z]:", cleaned))
+        or Path(cleaned).is_absolute()
+    ):
+        raise ValueError(
+            f"Invalid memory store path {v!r}: must be a safe project-relative path (no absolute paths, drive letters, or '~')."
+        )
+    posix_path = PurePosixPath(cleaned)
+    if ".." in posix_path.parts or any(":" in part or "\x00" in part for part in posix_path.parts):
+        raise ValueError(
+            f"Invalid memory store path {v!r}: path traversal ('..') or drive prefixes are forbidden."
+        )
+    normalized = posix_path.as_posix()
+    if not normalized or normalized == ".":
+        raise ValueError(f"Invalid memory store path {v!r}: path must resolve to a file inside the project workspace.")
+    return normalized
+
+
+class MemoryStoreSpec(SanitizedBaseModel):
+    """First-class persistent or session memory store definition."""
+
+    id: str = Field(..., description="Unique slug identifier for the memory store")
+    name: str = Field(default="", description="Human-readable memory store title")
+    description: str = Field(default="", description="Purpose and contents stored in this memory")
+    backend: MemoryBackend = Field(default="file")
+    kind: MemoryKind = Field(default="semantic")
+    lifetime: MemoryLifetime = Field(default="persistent")
+
+    # File-backed options
+    path: Optional[str] = Field(
+        default=None,
+        description="Optional project-relative path (defaults to .harness-eval/memory/<id>.<ext>)",
+    )
+    format: MemoryFileFormat = Field(default="markdown")
+    track_in_git: bool = Field(
+        default=False,
+        description="When False, non-.harness-eval file paths are excluded from benchmark evaluation diffs",
+    )
+    seed_content: str = Field(default="", description="Initial seed text when deploying the file-backed store")
+
+    # Native-backed options
+    native_scope: Optional[NativeMemoryScope] = Field(default=None)
+    auto_memory_enabled: Optional[bool] = Field(default=None)
+
+    # MCP-backed options
+    mcp_server_id: Optional[str] = Field(
+        default=None,
+        description="MCP server ID implementing memory tools when backend == 'mcp'",
+    )
+
+    # Retention & lifecycle options
+    max_entries: Optional[int] = Field(default=None, ge=1, le=10000)
+    retention_policy: Optional[str] = Field(default=None)
+    flush_on_compact: bool = Field(default=False)
+    flush_on_stop: bool = Field(default=False)
+    auto_generate_skills: bool = Field(default=False)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        return validate_safe_slug_id(v, kind="memory_store")
+
+    @field_validator("name", "description", "seed_content", mode="before")
+    @classmethod
+    def _coerce_none_text(cls, v: Any) -> Any:
+        return "" if v is None else v
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _validate_path(cls, v: Any) -> Optional[str]:
+        return _validate_safe_relative_memory_path(v)
+
+    @field_validator("native_scope", "mcp_server_id", "retention_policy", mode="before")
+    @classmethod
+    def _normalize_optional_str(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
+
+    @model_validator(mode="after")
+    def _default_name_to_id(self) -> "MemoryStoreSpec":
+        if not self.name.strip():
+            self.name = self.id
+        return self
+
+
+class AgentMemoryBinding(SanitizedBaseModel):
+    """Binds an agent to a memory store with explicit least-privilege read/write access."""
+
+    memory_id: str = Field(..., description="Target MemoryStoreSpec.id (shared or private)")
+    access: MemoryAccessMode = Field(default="read_write")
+    instructions: str = Field(
+        default="",
+        description="Agent-specific guidance on how/when to read or update this memory store",
+    )
+
+    @field_validator("memory_id")
+    @classmethod
+    def _validate_memory_id(cls, v: str) -> str:
+        return validate_safe_slug_id(v, kind="memory_store")
+
+    @field_validator("instructions", mode="before")
+    @classmethod
+    def _coerce_none_instructions(cls, v: Any) -> Any:
+        return "" if v is None else v
+
+
+class ResolvedMemoryBinding(SanitizedBaseModel):
+    """Resolved memory store binding for an agent including private flag and effective file path."""
+
+    store: MemoryStoreSpec
+    access: MemoryAccessMode = Field(default="read_write")
+    instructions: str = Field(default="")
+    is_private: bool = Field(default=False)
+    owner_agent_id: Optional[str] = Field(default=None)
+    resolved_path: Optional[str] = Field(default=None)
+
+
+def _dedup_and_validate_private_memories(memories: List[MemoryStoreSpec]) -> List[MemoryStoreSpec]:
+    """Strip private memory IDs, reject empty IDs, and deduplicate within a single agent (first wins)."""
+    seen_ids: set[str] = set()
+    deduped: List[MemoryStoreSpec] = []
+    for store in memories:
+        cleaned = (store.id or "").strip()
+        if not cleaned:
+            raise ValueError("Private memory store id must be non-empty.")
+        if cleaned in seen_ids:
+            continue
+        seen_ids.add(cleaned)
+        deduped.append(store if store.id == cleaned else store.model_copy(update={"id": cleaned}))
+    return deduped
+
+
+def _dedup_memory_bindings(bindings: List[AgentMemoryBinding]) -> List[AgentMemoryBinding]:
+    """Deduplicate agent memory bindings by `memory_id` (last wins)."""
+    deduped: Dict[str, AgentMemoryBinding] = {}
+    for binding in bindings:
+        deduped[binding.memory_id] = binding
+    return list(deduped.values())
+
+
+def resolve_effective_memory_path(
+    store: MemoryStoreSpec,
+    owner_agent_id: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve the workspace-relative file path for a memory store (None for MCP or pathless native stores)."""
+    if store.backend == "file":
+        if store.path:
+            return store.path
+        ext = "json" if store.format == "json" else "md"
+        if owner_agent_id:
+            return f".harness-eval/memory/{owner_agent_id}/{store.id}.{ext}"
+        return f".harness-eval/memory/{store.id}.{ext}"
+    if store.backend == "native":
+        return store.path if store.path else None
+    return None
+
+
 class OrchestratorSpec(SanitizedBaseModel):
     id: str = Field(default="root_orchestrator")
     name: str = Field(default="Lead Orchestrator")
@@ -186,10 +363,22 @@ class OrchestratorSpec(SanitizedBaseModel):
         default_factory=list,
         description="Private MCP server configurations embedded directly inside this agent",
     )
+    memory_access: List[AgentMemoryBinding] = Field(
+        default_factory=list,
+        description="Bindings to shared or private memory stores with explicit read/read_write access",
+    )
+    private_memory: List[MemoryStoreSpec] = Field(
+        default_factory=list,
+        description="Private memory stores scoped exclusively to the orchestrator",
+    )
+    native_memory_scope: Optional[NativeMemoryScope] = Field(
+        default=None,
+        description="Optional native harness memory scope ('project', 'user', 'local')",
+    )
     permissions: AgentPermissions = Field(default_factory=AgentPermissions)
     budgets: ExecutionBudgets = Field(default_factory=ExecutionBudgets)
 
-    @field_validator("mcp_servers", "embedded_mcp_servers", mode="before")
+    @field_validator("mcp_servers", "embedded_mcp_servers", "memory_access", "private_memory", mode="before")
     @classmethod
     def _coerce_none_mcp_lists(cls, v: Any) -> Any:
         return [] if v is None else v
@@ -198,6 +387,24 @@ class OrchestratorSpec(SanitizedBaseModel):
     @classmethod
     def _validate_embedded_mcp_servers(cls, v: List[MCPServerSpec]) -> List[MCPServerSpec]:
         return _dedup_and_validate_embedded_mcps(v)
+
+    @field_validator("private_memory", mode="after")
+    @classmethod
+    def _validate_private_memory(cls, v: List[MemoryStoreSpec]) -> List[MemoryStoreSpec]:
+        return _dedup_and_validate_private_memories(v)
+
+    @field_validator("memory_access", mode="after")
+    @classmethod
+    def _validate_memory_access(cls, v: List[AgentMemoryBinding]) -> List[AgentMemoryBinding]:
+        return _dedup_memory_bindings(v)
+
+    @field_validator("native_memory_scope", mode="before")
+    @classmethod
+    def _normalize_native_memory_scope(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
 
 
 class RoleSpec(SanitizedBaseModel):
@@ -246,10 +453,22 @@ class SubagentSpec(SanitizedBaseModel):
         default_factory=list,
         description="Private MCP server configurations embedded directly inside this agent",
     )
+    memory_access: List[AgentMemoryBinding] = Field(
+        default_factory=list,
+        description="Bindings to shared or private memory stores with explicit read/read_write access",
+    )
+    private_memory: List[MemoryStoreSpec] = Field(
+        default_factory=list,
+        description="Private memory stores scoped exclusively to this subagent",
+    )
+    native_memory_scope: Optional[NativeMemoryScope] = Field(
+        default=None,
+        description="Optional native harness memory scope ('project', 'user', 'local')",
+    )
     permissions: AgentPermissions = Field(default_factory=AgentPermissions)
     max_turns: int = Field(default=20, ge=1, le=200)
 
-    @field_validator("mcp_servers", "embedded_mcp_servers", mode="before")
+    @field_validator("mcp_servers", "embedded_mcp_servers", "memory_access", "private_memory", mode="before")
     @classmethod
     def _coerce_none_mcp_lists(cls, v: Any) -> Any:
         return [] if v is None else v
@@ -258,6 +477,24 @@ class SubagentSpec(SanitizedBaseModel):
     @classmethod
     def _validate_embedded_mcp_servers(cls, v: List[MCPServerSpec]) -> List[MCPServerSpec]:
         return _dedup_and_validate_embedded_mcps(v)
+
+    @field_validator("private_memory", mode="after")
+    @classmethod
+    def _validate_private_memory(cls, v: List[MemoryStoreSpec]) -> List[MemoryStoreSpec]:
+        return _dedup_and_validate_private_memories(v)
+
+    @field_validator("memory_access", mode="after")
+    @classmethod
+    def _validate_memory_access(cls, v: List[AgentMemoryBinding]) -> List[AgentMemoryBinding]:
+        return _dedup_memory_bindings(v)
+
+    @field_validator("native_memory_scope", mode="before")
+    @classmethod
+    def _normalize_native_memory_scope(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        return cleaned if cleaned else None
 
     @field_validator("role", mode="before")
     @classmethod
@@ -523,6 +760,11 @@ class AgentArchitecture(SanitizedBaseModel):
     commands: List[CommandSpec] = Field(default_factory=list)
     hooks: List[HookSpec] = Field(default_factory=list)
     mcp_servers: List[MCPServerSpec] = Field(default_factory=list)
+    memory_stores: List[MemoryStoreSpec] = Field(default_factory=list)
+    auto_generate_memory_skills: bool = Field(
+        default=False,
+        description="Automatically synthesize /recall and /remember skills from memory store bindings",
+    )
     topology: TopologySpec = Field(default_factory=TopologySpec)
     visual_layout: VisualLayout = Field(default_factory=VisualLayout)
 
@@ -537,6 +779,8 @@ class AgentArchitecture(SanitizedBaseModel):
         data = dict(data)
         if "roles" in data and data["roles"] is None:
             data["roles"] = []
+        if "memory_stores" in data and data["memory_stores"] is None:
+            data["memory_stores"] = []
         raw_top_mcps = list(data.get("mcp_servers") or [])
         existing_top_ids: set[str] = set()
         for item in raw_top_mcps:
@@ -741,6 +985,16 @@ class AgentArchitecture(SanitizedBaseModel):
             seen_mcps.add(srv_id)
             srv.id = srv_id
 
+        seen_memories: set[str] = set()
+        for mem in self.memory_stores:
+            mem_id = (mem.id or "").strip()
+            if not mem_id:
+                raise ValueError("Memory store id must be non-empty.")
+            if mem_id in seen_memories:
+                raise ValueError(f"Duplicate memory store id '{mem_id}' in blueprint memory_stores.")
+            seen_memories.add(mem_id)
+            mem.id = mem_id
+
         return self
 
     @model_validator(mode="after")
@@ -870,6 +1124,93 @@ class AgentArchitecture(SanitizedBaseModel):
             return linked.description
         return sa.role or ""
 
+    def has_memory_configuration(self) -> bool:
+        """Return True if the blueprint declares any shared, private, or native memory settings."""
+        if self.memory_stores or self.auto_generate_memory_skills:
+            return True
+        if (
+            self.orchestrator.memory_access
+            or self.orchestrator.private_memory
+            or self.orchestrator.native_memory_scope
+        ):
+            return True
+        return any(
+            sa.memory_access or sa.private_memory or sa.native_memory_scope
+            for sa in self.subagents
+        )
+
+
+def effective_memory_bindings_for_agent(
+    bp: AgentArchitecture,
+    agent_id: str,
+) -> List[ResolvedMemoryBinding]:
+    """Resolve all effective memory bindings (shared + implicit private stores) for `agent_id`."""
+    agent: OrchestratorSpec | SubagentSpec | None = None
+    if bp.orchestrator.id == agent_id:
+        agent = bp.orchestrator
+    else:
+        for sa in bp.subagents:
+            if sa.id == agent_id:
+                agent = sa
+                break
+    if agent is None:
+        return []
+
+    shared_map: Dict[str, MemoryStoreSpec] = {m.id: m for m in bp.memory_stores}
+    private_map: Dict[str, MemoryStoreSpec] = {m.id: m for m in agent.private_memory}
+
+    resolved: List[ResolvedMemoryBinding] = []
+    seen_ids: set[str] = set()
+
+    for binding in agent.memory_access:
+        mid = binding.memory_id
+        if mid in seen_ids:
+            continue
+        if mid in private_map:
+            store = private_map[mid]
+            resolved.append(
+                ResolvedMemoryBinding(
+                    store=store,
+                    access=binding.access,
+                    instructions=binding.instructions,
+                    is_private=True,
+                    owner_agent_id=agent_id,
+                    resolved_path=resolve_effective_memory_path(store, owner_agent_id=agent_id),
+                )
+            )
+            seen_ids.add(mid)
+        elif mid in shared_map:
+            store = shared_map[mid]
+            resolved.append(
+                ResolvedMemoryBinding(
+                    store=store,
+                    access=binding.access,
+                    instructions=binding.instructions,
+                    is_private=False,
+                    owner_agent_id=None,
+                    resolved_path=resolve_effective_memory_path(store, owner_agent_id=None),
+                )
+            )
+            seen_ids.add(mid)
+
+    # Implicitly include private memory stores that do not have an explicit memory_access override
+    for pm in agent.private_memory:
+        if pm.id in seen_ids:
+            continue
+        resolved.append(
+            ResolvedMemoryBinding(
+                store=pm,
+                access="read_write",
+                instructions="",
+                is_private=True,
+                owner_agent_id=agent_id,
+                resolved_path=resolve_effective_memory_path(pm, owner_agent_id=agent_id),
+            )
+        )
+        seen_ids.add(pm.id)
+
+    return resolved
+
 
 class CompiledFile(SanitizedBaseModel):
     """A single native harness configuration or hook script file generated by a HarnessAdapter."""
@@ -878,6 +1219,7 @@ class CompiledFile(SanitizedBaseModel):
     content: str
     description: str
     executable: bool = False
+    preserve_if_exists: bool = False
 
 
 class CompilationResult(SanitizedBaseModel):
@@ -890,3 +1232,4 @@ class CompilationResult(SanitizedBaseModel):
     cli_preview_command: str
     interactive_launch_command: str
     notes: List[str] = Field(default_factory=list)
+    memory_excludes: List[str] = Field(default_factory=list)

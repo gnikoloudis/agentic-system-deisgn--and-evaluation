@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Code2,
   Cpu,
+  Database,
   FileCode2,
   FolderInput,
   FolderOutput,
@@ -40,10 +41,12 @@ import {
   parseCanvasNodeKey,
 } from "./components/ArchitectureCanvas";
 import { AgentMcpConfigPanel } from "./components/AgentMcpConfigPanel";
+import { AgentMemoryConfigPanel } from "./components/AgentMemoryConfigPanel";
 import { AgentRoleConfigPanel } from "./components/AgentRoleConfigPanel";
 import { ArchitecturePatternModal } from "./components/ArchitecturePatternModal";
 import { CreateAgentModal } from "./components/CreateAgentModal";
 import { ImportDirectoryModal } from "./components/ImportDirectoryModal";
+import { MemoryManagerPanel, MemoryStoreEditorCard } from "./components/MemoryManagerPanel";
 import { PatternConfigPanel } from "./components/PatternConfigPanel";
 import { RolesManagerPanel } from "./components/RolesManagerPanel";
 import { UserGuideDrawer } from "./components/UserGuideDrawer";
@@ -71,6 +74,12 @@ import {
   getSafeMcpLayoutKey,
   moveIndependentMcpToEmbedded,
 } from "./utils/mcpScope";
+import {
+  blueprintHasMemoryConfig,
+  createDefaultMemoryStore,
+  findSharedMemoryPosition,
+  getUniqueMemoryId,
+} from "./utils/memoryScope";
 import type {
   ABComparisonResponse,
   AdvisorSuggestion,
@@ -89,6 +98,8 @@ import type {
   TaskSpec,
   TelemetryEvent,
   TopologyPattern,
+  VerificationCheck,
+  VerificationCheckType,
 } from "./types";
 
 type ActiveTab = "studio" | "tasks" | "runner" | "evaluation" | "compare" | "advisor";
@@ -125,7 +136,7 @@ export default function App() {
   const [userGuideChapter, setUserGuideChapter] = useState<UserGuideChapterId | null>(null);
   const [isApplyingPattern, setIsApplyingPattern] = useState<boolean>(false);
   const [studioRightPanel, setStudioRightPanel] = useState<
-    "inspector" | "roles" | "commands" | "yaml" | "compiled" | "models"
+    "inspector" | "roles" | "memory" | "commands" | "yaml" | "compiled" | "models"
   >("inspector");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "unsaved">("saved");
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -280,7 +291,7 @@ export default function App() {
   const [taskYaml, setTaskYaml] = useState<string>("");
   const [showNewTaskTemplates, setShowNewTaskTemplates] = useState<boolean>(false);
   const [newVerifierName, setNewVerifierName] = useState<string>("");
-  const [newVerifierType, setNewVerifierType] = useState<string>("command_exit_code");
+  const [newVerifierType, setNewVerifierType] = useState<VerificationCheckType>("command_exit_code");
   const [newVerifierCommand, setNewVerifierCommand] = useState<string>("");
   const [newVerifierTargetPath, setNewVerifierTargetPath] = useState<string>("");
   const [newVerifierPattern, setNewVerifierPattern] = useState<string>("");
@@ -1323,13 +1334,29 @@ export default function App() {
         ? (selectedBlueprint.mcp_servers || []).find((m) => m.id === parsedSelection.id)
         : undefined
     : undefined;
+  const selectedMemoryStore = selectedBlueprint
+    ? parsedSelection?.kind === "memory"
+      ? (selectedBlueprint.memory_stores || []).find((m) => m.id === parsedSelection.id)
+      : parsedSelection?.kind === null &&
+          parsedSelection.id !== selectedBlueprint.orchestrator.id &&
+          !selectedSubagent &&
+          !selectedSkill &&
+          !selectedHook &&
+          !selectedMcpServer
+        ? (selectedBlueprint.memory_stores || []).find((m) => m.id === parsedSelection.id)
+        : undefined
+    : undefined;
   const isOrchestratorSelected = Boolean(
     selectedBlueprint &&
       (!selectedNodeId ||
         parsedSelection?.kind === "orchestrator" ||
         (parsedSelection?.kind === null &&
           parsedSelection.id === selectedBlueprint.orchestrator.id) ||
-        (!selectedSubagent && !selectedSkill && !selectedHook && !selectedMcpServer))
+        (!selectedSubagent &&
+          !selectedSkill &&
+          !selectedHook &&
+          !selectedMcpServer &&
+          !selectedMemoryStore))
   );
 
   const selectedMcpEnvKey = JSON.stringify(selectedMcpServer?.env || {});
@@ -1427,6 +1454,39 @@ export default function App() {
         ? `Added MCP server '${newId}' and assigned it to '${assignToAgentId}'`
         : `Added MCP server '${newId}'`
     );
+  };
+
+  const handleAddMemoryStore = () => {
+    if (!selectedBlueprint) return;
+    const existing = selectedBlueprint.memory_stores || [];
+    const newId = getUniqueMemoryId(
+      selectedBlueprint,
+      `memory-store-${existing.length + 1}`
+    );
+    const newStore = createDefaultMemoryStore(newId, {
+      name: `Memory Store ${existing.length + 1}`,
+      description: "Shared memory store accessible by authorized agents",
+      backend: "file",
+      kind: "semantic",
+      lifetime: "persistent",
+      format: "markdown",
+      seed_content: `# ${newId}\n\nStore shared project knowledge and decisions here.\n`,
+    });
+    const pos = findSharedMemoryPosition(selectedBlueprint);
+    handleCanvasBlueprintChange({
+      ...selectedBlueprint,
+      memory_stores: [...existing, newStore],
+      visual_layout: {
+        nodes: {
+          ...selectedBlueprint.visual_layout.nodes,
+          [makeCanvasNodeKey("memory", newId)]: pos,
+        },
+      },
+    });
+    setFocusedAgentMcpId(null);
+    setSelectedNodeId(makeCanvasNodeKey("memory", newId));
+    setStudioRightPanel("inspector");
+    notify(`Added shared memory store '${newId}'`);
   };
 
   const handleCreateAgentWithMcp = ({
@@ -2300,6 +2360,14 @@ export default function App() {
                       <span className="truncate">Independent MCP</span>
                     </button>
                     <button
+                      onClick={handleAddMemoryStore}
+                      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-rose-950/60 hover:bg-rose-900/60 border border-rose-700/50 text-rose-200 text-[11px] font-medium cursor-pointer"
+                      title="Add a shared Blueprint Memory Store node to the canvas"
+                    >
+                      <Database className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">+ Memory Store</span>
+                    </button>
+                    <button
                       onClick={() => {
                         setMcpJsonSourceId(null);
                         setMcpImportMode("merge");
@@ -2547,6 +2615,7 @@ export default function App() {
                   <span className="inline-block w-2.5 h-2.5 rounded-full bg-emerald-500 ml-2" /> Skill
                   <span className="inline-block w-2.5 h-2.5 rounded-full bg-amber-500 ml-2" /> Hook
                   <span className="inline-block w-2.5 h-2.5 rounded-full bg-purple-500 ml-2" /> MCP
+                  <span className="inline-block w-2.5 h-2.5 rounded-full bg-rose-500 ml-2" /> Memory
                 </div>
               </div>
               <div className="flex-1 min-w-0 min-h-0">
@@ -2569,6 +2638,7 @@ export default function App() {
                 {[
                   { id: "inspector", label: "Inspector", icon: Bot },
                   { id: "roles", label: `Roles (${(selectedBlueprint.roles || []).length})`, icon: UserCheck },
+                  { id: "memory", label: `Memory (${(selectedBlueprint.memory_stores || []).length})`, icon: Database },
                   { id: "commands", label: `Commands (${(selectedBlueprint.commands || []).length})`, icon: Sparkles },
                   { id: "models", label: "Models", icon: Cpu },
                   { id: "yaml", label: "YAML", icon: Code2 },
@@ -2902,6 +2972,19 @@ export default function App() {
                           setMcpJsonError(null);
                           setShowMcpJsonModal(true);
                         }}
+                        onNotify={notify}
+                      />
+
+                      <AgentMemoryConfigPanel
+                        blueprint={selectedBlueprint}
+                        agentKind="orchestrator"
+                        agentId={selectedBlueprint.orchestrator.id}
+                        onUpdateBlueprint={handleCanvasBlueprintChange}
+                        onFocusMemoryNode={(memId) => {
+                          setFocusedAgentMcpId(null);
+                          setSelectedNodeId(makeCanvasNodeKey("memory", memId));
+                        }}
+                        onOpenMemoryTab={() => setStudioRightPanel("memory")}
                         onNotify={notify}
                       />
                     </div>
@@ -3269,6 +3352,19 @@ export default function App() {
                           setMcpJsonError(null);
                           setShowMcpJsonModal(true);
                         }}
+                        onNotify={notify}
+                      />
+
+                      <AgentMemoryConfigPanel
+                        blueprint={selectedBlueprint}
+                        agentKind="subagent"
+                        agentId={selectedSubagent.id}
+                        onUpdateBlueprint={handleCanvasBlueprintChange}
+                        onFocusMemoryNode={(memId) => {
+                          setFocusedAgentMcpId(null);
+                          setSelectedNodeId(makeCanvasNodeKey("memory", memId));
+                        }}
+                        onOpenMemoryTab={() => setStudioRightPanel("memory")}
                         onNotify={notify}
                       />
                     </div>
@@ -4165,6 +4261,50 @@ export default function App() {
                     </div>
                   )}
 
+                  {selectedMemoryStore && (
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-bold uppercase tracking-wider text-rose-400">
+                            Shared Memory Store: {selectedMemoryStore.id}
+                          </span>
+                          <p className="text-[10px] text-slate-400 mt-0.5">
+                            Click Rose canvas edges to toggle R ↔ RW, or configure access below.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setStudioRightPanel("memory")}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-950/80 border border-slate-700 hover:border-rose-600/60 text-rose-200 text-[10px] font-semibold cursor-pointer shrink-0"
+                        >
+                          Memory Tab
+                        </button>
+                      </div>
+
+                      <MemoryStoreEditorCard
+                        store={selectedMemoryStore}
+                        blueprint={selectedBlueprint}
+                        alwaysExpanded={true}
+                        onUpdateBlueprint={handleCanvasBlueprintChange}
+                        onRenamedMemoryId={(_, newId) =>
+                          setSelectedNodeId(makeCanvasNodeKey("memory", newId))
+                        }
+                        onDeletedMemory={() =>
+                          setSelectedNodeId(
+                            makeCanvasNodeKey("orchestrator", selectedBlueprint.orchestrator.id)
+                          )
+                        }
+                        onDemotedToPrivate={(agentKind, agentId) =>
+                          setSelectedNodeId(makeCanvasNodeKey(agentKind, agentId))
+                        }
+                        onSelectAgent={(agentKind, agentId) =>
+                          setSelectedNodeId(makeCanvasNodeKey(agentKind, agentId))
+                        }
+                        onNotify={notify}
+                      />
+                    </div>
+                  )}
+
                   {/* Topology Edges Table — Separated into Workflow Handoffs (Agent -> Agent) and Skill Assignments (Agent -> Skill) */}
                   {(() => {
                     const agentIds = new Set([
@@ -4483,6 +4623,25 @@ export default function App() {
                   onSelectSubagent={(subagentId) => {
                     setFocusedAgentMcpId(null);
                     setSelectedNodeId(makeCanvasNodeKey("subagent", subagentId));
+                    setStudioRightPanel("inspector");
+                  }}
+                  onNotify={notify}
+                />
+              )}
+
+              {/* Panel 1.2: Blueprint Memory Stores Manager */}
+              {studioRightPanel === "memory" && (
+                <MemoryManagerPanel
+                  blueprint={selectedBlueprint}
+                  onUpdateBlueprint={handleCanvasBlueprintChange}
+                  onSelectAgent={(agentKind, agentId) => {
+                    setFocusedAgentMcpId(null);
+                    setSelectedNodeId(makeCanvasNodeKey(agentKind, agentId));
+                    setStudioRightPanel("inspector");
+                  }}
+                  onFocusMemoryNode={(memoryId) => {
+                    setFocusedAgentMcpId(null);
+                    setSelectedNodeId(makeCanvasNodeKey("memory", memoryId));
                     setStudioRightPanel("inspector");
                   }}
                   onNotify={notify}
@@ -5194,12 +5353,27 @@ export default function App() {
 
                             {activeFile && (
                               <div className="flex flex-col shrink-0">
-                                <div className="text-[11px] text-slate-400 mb-1">
-                                  {activeFile.description}
+                                <div className="text-[11px] text-slate-400 mb-1 flex items-center justify-between gap-2">
+                                  <span>{activeFile.description}</span>
+                                  {activeFile.preserve_if_exists && (
+                                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-rose-950/80 text-rose-200 border border-rose-700/60 shrink-0">
+                                      preserve_if_exists
+                                    </span>
+                                  )}
                                 </div>
                                 <pre className="h-72 max-h-96 overflow-auto resize-y bg-slate-950 border border-slate-800 rounded-xl p-3 font-mono text-[11px] text-slate-200 leading-relaxed whitespace-pre-wrap">
                                   {activeFile.content}
                                 </pre>
+                              </div>
+                            )}
+                            {(compiledResult.memory_excludes || []).length > 0 && (
+                              <div className="p-2 rounded-lg bg-slate-950 border border-rose-800/40 text-[10px] text-slate-300 space-y-1 shrink-0">
+                                <div className="font-bold uppercase tracking-wider text-rose-300">
+                                  Memory Git-Diff Excludes ({compiledResult.memory_excludes!.length})
+                                </div>
+                                <div className="font-mono text-slate-400 break-all">
+                                  {compiledResult.memory_excludes!.join(", ")}
+                                </div>
                               </div>
                             )}
                           </>
@@ -5451,8 +5625,8 @@ export default function App() {
                         workspace_source: exportDir.trim() || ".",
                         expected_subagents: selectedBlueprint ? selectedBlueprint.subagents.map((s) => s.id) : ["planner", "coder", "verifier"],
                         verifiers: [
-                          { id: "tsc_check", name: "TypeScript Type-Check (npx tsc -b)", type: "command_exit_code", command: "npx tsc -b", weight: 2.0, required: true, timeout_seconds: 60 },
-                          { id: "prod_build", name: "Production Build (npm run build)", type: "command_exit_code", command: "npm run build", weight: 2.0, required: true, timeout_seconds: 90 },
+                          { id: "tsc_check", name: "TypeScript Type-Check (npx tsc -b)", type: "command_exit_code" as const, command: "npx tsc -b", weight: 2.0, required: true, timeout_seconds: 60 },
+                          { id: "prod_build", name: "Production Build (npm run build)", type: "command_exit_code" as const, command: "npm run build", weight: 2.0, required: true, timeout_seconds: 90 },
                         ],
                         tags: ["react", "typescript", "frontend-ui"],
                       },
@@ -5469,8 +5643,8 @@ export default function App() {
                         workspace_source: exportDir.trim() || ".",
                         expected_subagents: selectedBlueprint ? selectedBlueprint.subagents.map((s) => s.id) : ["planner", "coder", "verifier"],
                         verifiers: [
-                          { id: "pytest_suite", name: "Pytest Suite (pytest -v)", type: "pytest_pass", command: "pytest -v", weight: 2.0, required: true, timeout_seconds: 60 },
-                          { id: "diff_limit", name: "Concise Diff (<= 200 lines)", type: "git_diff_max_lines", max_lines: 200, weight: 0.5, required: false, timeout_seconds: 10 },
+                          { id: "pytest_suite", name: "Pytest Suite (pytest -v)", type: "pytest_pass" as const, command: "pytest -v", weight: 2.0, required: true, timeout_seconds: 60 },
+                          { id: "diff_limit", name: "Concise Diff (<= 200 lines)", type: "git_diff_max_lines" as const, max_lines: 200, weight: 0.5, required: false, timeout_seconds: 10 },
                         ],
                         tags: ["python", "backend", "pytest"],
                       },
@@ -5487,8 +5661,8 @@ export default function App() {
                         workspace_source: exportDir.trim() || ".",
                         expected_subagents: selectedBlueprint ? selectedBlueprint.subagents.map((s) => s.id) : ["requirements_elicitor", "workflow_architect", "user_story_author", "ba_qa_gatekeeper"],
                         verifiers: [
-                          { id: "user_story_std", name: "User Story Standard (Connextra + 3Cs + INVEST + BDD)", type: "user_story_invest_check", target_path: "EPICS_AND_USER_STORIES.md", weight: 2.5, required: true, timeout_seconds: 15 },
-                          { id: "mermaid_docs", name: "Valid Mermaid Diagrams", type: "mermaid_diagram_valid", target_path: "WORKFLOWS_AND_DELIVERY_DOCS.md", weight: 1.5, required: true, timeout_seconds: 15 },
+                          { id: "user_story_std", name: "User Story Standard (Connextra + 3Cs + INVEST + BDD)", type: "user_story_invest_check" as const, target_path: "EPICS_AND_USER_STORIES.md", weight: 2.5, required: true, timeout_seconds: 15 },
+                          { id: "mermaid_docs", name: "Valid Mermaid Diagrams", type: "mermaid_diagram_valid" as const, target_path: "WORKFLOWS_AND_DELIVERY_DOCS.md", weight: 1.5, required: true, timeout_seconds: 15 },
                         ],
                         tags: ["business-analysis", "no-code", "user-stories"],
                       },
@@ -5505,8 +5679,8 @@ export default function App() {
                         workspace_source: exportDir.trim() || ".",
                         expected_subagents: selectedBlueprint ? selectedBlueprint.subagents.map((s) => s.id) : [],
                         verifiers: [
-                          { id: "summary_exists", name: "MEETING_SUMMARY.md exists", type: "file_exists", target_path: "MEETING_SUMMARY.md", weight: 1.0, required: true, timeout_seconds: 10 },
-                          { id: "pm_sections", name: "Required PM Sections Present", type: "markdown_sections_present", target_path: "MEETING_SUMMARY.md", pattern: "Executive Summary,Decisions,Action Items,Risks,Next Steps", weight: 2.0, required: true, timeout_seconds: 15 },
+                          { id: "summary_exists", name: "MEETING_SUMMARY.md exists", type: "file_exists" as const, target_path: "MEETING_SUMMARY.md", weight: 1.0, required: true, timeout_seconds: 10 },
+                          { id: "pm_sections", name: "Required PM Sections Present", type: "markdown_sections_present" as const, target_path: "MEETING_SUMMARY.md", pattern: "Executive Summary,Decisions,Action Items,Risks,Next Steps", weight: 2.0, required: true, timeout_seconds: 15 },
                         ],
                         tags: ["product-management", "no-code", "meetings"],
                       },
@@ -5523,7 +5697,7 @@ export default function App() {
                         workspace_source: exportDir.trim() || ".",
                         expected_subagents: selectedBlueprint ? selectedBlueprint.subagents.map((s) => s.id) : [],
                         verifiers: [
-                          { id: "deliverable_check", name: "Primary Deliverable Exists", type: "file_exists", target_path: "README.md", weight: 1.0, required: true, timeout_seconds: 10 },
+                          { id: "deliverable_check", name: "Primary Deliverable Exists", type: "file_exists" as const, target_path: "README.md", weight: 1.0, required: true, timeout_seconds: 10 },
                         ],
                         tags: ["custom"],
                       },
@@ -5832,32 +6006,36 @@ export default function App() {
 
                     {/* Quick Add Presets */}
                     <div className="flex flex-wrap gap-1.5 pb-2 border-b border-slate-800">
-                      {[
+                      {([
                         {
                           label: "+ npm run build",
-                          check: { id: `npm_build_${Date.now().toString().slice(-3)}`, name: "Frontend Production Build (npm run build)", type: "command_exit_code", command: "npm run build", weight: 2.0, required: true, timeout_seconds: 90 },
+                          check: { id: `npm_build_${Date.now().toString().slice(-3)}`, name: "Frontend Production Build (npm run build)", type: "command_exit_code" as const, command: "npm run build", weight: 2.0, required: true, timeout_seconds: 90 },
                         },
                         {
                           label: "+ npx tsc -b",
-                          check: { id: `tsc_${Date.now().toString().slice(-3)}`, name: "TypeScript Type-Check (npx tsc -b)", type: "command_exit_code", command: "npx tsc -b", weight: 1.5, required: true, timeout_seconds: 60 },
+                          check: { id: `tsc_${Date.now().toString().slice(-3)}`, name: "TypeScript Type-Check (npx tsc -b)", type: "command_exit_code" as const, command: "npx tsc -b", weight: 1.5, required: true, timeout_seconds: 60 },
                         },
                         {
                           label: "+ pytest -v",
-                          check: { id: `pytest_${Date.now().toString().slice(-3)}`, name: "Pytest Unit Test Suite", type: "pytest_pass", command: "pytest -v", weight: 2.0, required: true, timeout_seconds: 60 },
+                          check: { id: `pytest_${Date.now().toString().slice(-3)}`, name: "Pytest Unit Test Suite", type: "pytest_pass" as const, command: "pytest -v", weight: 2.0, required: true, timeout_seconds: 60 },
                         },
                         {
                           label: "+ User Story (3Cs + INVEST + BDD)",
-                          check: { id: `user_story_invest_${Date.now().toString().slice(-3)}`, name: "User Story Standard (3Cs + INVEST + Dev-QA BDD)", type: "user_story_invest_check", target_path: "EPICS_AND_USER_STORIES.md", weight: 2.5, required: true, timeout_seconds: 15 },
+                          check: { id: `user_story_invest_${Date.now().toString().slice(-3)}`, name: "User Story Standard (3Cs + INVEST + Dev-QA BDD)", type: "user_story_invest_check" as const, target_path: "EPICS_AND_USER_STORIES.md", weight: 2.5, required: true, timeout_seconds: 15 },
                         },
                         {
                           label: "+ Required Markdown Sections",
-                          check: { id: `md_sections_${Date.now().toString().slice(-3)}`, name: "Required Specification Sections Present", type: "markdown_sections_present", target_path: "EPICS_AND_USER_STORIES.md", pattern: "Epics,User Stories,Conversation,Confirmation,INVEST,Traceability Matrix", weight: 1.5, required: true, timeout_seconds: 15 },
+                          check: { id: `md_sections_${Date.now().toString().slice(-3)}`, name: "Required Specification Sections Present", type: "markdown_sections_present" as const, target_path: "EPICS_AND_USER_STORIES.md", pattern: "Epics,User Stories,Conversation,Confirmation,INVEST,Traceability Matrix", weight: 1.5, required: true, timeout_seconds: 15 },
                         },
                         {
                           label: "+ Mermaid Diagrams",
-                          check: { id: `mermaid_valid_${Date.now().toString().slice(-3)}`, name: "Valid Mermaid Process & State Diagrams", type: "mermaid_diagram_valid", target_path: "WORKFLOWS_AND_DELIVERY_DOCS.md", weight: 1.5, required: true, timeout_seconds: 15 },
+                          check: { id: `mermaid_valid_${Date.now().toString().slice(-3)}`, name: "Valid Mermaid Process & State Diagrams", type: "mermaid_diagram_valid" as const, target_path: "WORKFLOWS_AND_DELIVERY_DOCS.md", weight: 1.5, required: true, timeout_seconds: 15 },
                         },
-                      ].map((btn) => (
+                        {
+                          label: "+ Memory Updated",
+                          check: { id: `memory_updated_${Date.now().toString().slice(-3)}`, name: "Memory Store Updated Beyond Seed", type: "memory_updated" as const, target_path: null, pattern: null, weight: 1.5, required: true, timeout_seconds: 15 },
+                        },
+                      ] satisfies Array<{ label: string; check: VerificationCheck }>).map((btn) => (
                         <button
                           key={btn.label}
                           onClick={async () => {
@@ -5913,7 +6091,7 @@ export default function App() {
                         />
                         <select
                           value={newVerifierType}
-                          onChange={(e) => setNewVerifierType(e.target.value)}
+                          onChange={(e) => setNewVerifierType(e.target.value as VerificationCheckType)}
                           className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-[11px] text-cyan-300"
                         >
                           <option value="command_exit_code">command_exit_code (CLI command)</option>
@@ -5924,6 +6102,7 @@ export default function App() {
                           <option value="markdown_sections_present">markdown_sections_present</option>
                           <option value="user_story_invest_check">user_story_invest_check</option>
                           <option value="mermaid_diagram_valid">mermaid_diagram_valid</option>
+                          <option value="memory_updated">memory_updated</option>
                           <option value="git_diff_contains">git_diff_contains</option>
                           <option value="git_diff_max_lines">git_diff_max_lines</option>
                         </select>
@@ -5937,17 +6116,25 @@ export default function App() {
                             className="col-span-2 bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-[11px]"
                           />
                         )}
-                        {["file_exists", "file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "user_story_invest_check", "mermaid_diagram_valid"].includes(newVerifierType) && (
+                        {["file_exists", "file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "user_story_invest_check", "mermaid_diagram_valid", "memory_updated"].includes(newVerifierType) && (
                           <input
-                            placeholder="Target File (e.g. src/App.tsx or MEETING_SUMMARY.md)"
+                            placeholder={
+                              newVerifierType === "memory_updated"
+                                ? "Target Memory File (optional, e.g. .harness-eval/memory/project-knowledge.md)"
+                                : "Target File (e.g. src/App.tsx or MEETING_SUMMARY.md)"
+                            }
                             value={newVerifierTargetPath}
                             onChange={(e) => setNewVerifierTargetPath(e.target.value)}
                             className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-[11px]"
                           />
                         )}
-                        {["file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "git_diff_contains"].includes(newVerifierType) && (
+                        {["file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "git_diff_contains", "memory_updated"].includes(newVerifierType) && (
                           <input
-                            placeholder="Regex or comma-separated headings"
+                            placeholder={
+                              newVerifierType === "memory_updated"
+                                ? "Optional regex pattern required in memory"
+                                : "Regex or comma-separated headings"
+                            }
                             value={newVerifierPattern}
                             onChange={(e) => setNewVerifierPattern(e.target.value)}
                             className="bg-slate-900 border border-slate-800 rounded-lg px-2 py-1.5 font-mono text-[11px]"
@@ -6001,17 +6188,17 @@ export default function App() {
                         <button
                           onClick={async () => {
                             const checkId = editingVerifierId || `chk_${Date.now().toString().slice(-4)}`;
-                            const builtCheck = {
+                            const builtCheck: VerificationCheck = {
                               id: checkId,
                               name: newVerifierName.trim() || `${newVerifierType} check`,
                               type: newVerifierType,
                               command: ["command_exit_code", "pytest_pass"].includes(newVerifierType)
                                 ? newVerifierCommand.trim() || null
                                 : null,
-                              target_path: ["file_exists", "file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "user_story_invest_check", "mermaid_diagram_valid"].includes(newVerifierType)
+                              target_path: ["file_exists", "file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "user_story_invest_check", "mermaid_diagram_valid", "memory_updated"].includes(newVerifierType)
                                 ? newVerifierTargetPath.trim() || null
                                 : null,
-                              pattern: ["file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "git_diff_contains"].includes(newVerifierType)
+                              pattern: ["file_contains_regex", "file_not_contains_regex", "markdown_sections_present", "git_diff_contains", "memory_updated"].includes(newVerifierType)
                                 ? newVerifierPattern.trim() || null
                                 : null,
                               max_lines: newVerifierType === "git_diff_max_lines" ? newVerifierMaxLines : null,
@@ -6665,9 +6852,11 @@ export default function App() {
                           key={ev.id || idx}
                           className={`p-3.5 rounded-xl border text-xs flex items-start justify-between gap-4 ${ev.status === "blocked" || ev.event_type === "TopologyViolation"
                             ? "bg-rose-950/40 border-rose-700/70"
-                            : ev.event_type === "SubagentStart"
-                              ? "bg-cyan-950/35 border-cyan-700/60"
-                              : "bg-slate-900/90 border-slate-800"
+                            : ev.event_type === "PreCompact"
+                              ? "bg-amber-950/35 border-amber-700/60"
+                              : ev.event_type === "SubagentStart"
+                                ? "bg-cyan-950/35 border-cyan-700/60"
+                                : "bg-slate-900/90 border-slate-800"
                             }`}
                         >
                           <div className="space-y-1.5 min-w-0 flex-1">
@@ -6675,7 +6864,13 @@ export default function App() {
                               <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950 text-slate-400 border border-slate-800">
                                 #{idx + 1}
                               </span>
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-800 text-indigo-300 font-semibold">
+                              <span
+                                className={`font-mono text-[10px] px-2 py-0.5 rounded font-semibold ${
+                                  ev.event_type === "PreCompact"
+                                    ? "bg-amber-950/90 text-amber-200 border border-amber-600/60"
+                                    : "bg-slate-800 text-indigo-300"
+                                }`}
+                              >
                                 {ev.event_type}
                               </span>
                               <span className="font-semibold text-cyan-300">@{ev.agent_id}</span>
@@ -6810,6 +7005,85 @@ export default function App() {
                     </div>
                   ))}
                 </div>
+
+                {(() => {
+                  const evalBp =
+                    blueprints.find(
+                      (b) => b.metadata.id === activeRun.evaluation?.architecture_id
+                    ) ||
+                    (selectedBlueprint?.metadata.id ===
+                    activeRun.evaluation?.architecture_id
+                      ? selectedBlueprint
+                      : null);
+                  const memReads =
+                    activeRun.evaluation.trajectory.memory_reads_count ?? 0;
+                  const memWrites =
+                    activeRun.evaluation.trajectory.memory_writes_count ?? 0;
+                  const memBlocked =
+                    activeRun.evaluation.trajectory.memory_blocked_writes_count ?? 0;
+                  const showMemoryRow =
+                    blueprintHasMemoryConfig(evalBp) ||
+                    memReads > 0 ||
+                    memWrites > 0 ||
+                    memBlocked > 0;
+                  if (!showMemoryRow) return null;
+                  return (
+                    <div className="p-4 rounded-2xl bg-slate-900 border border-rose-800/50 flex items-center justify-between gap-4 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Database className="w-4 h-4 text-rose-400" />
+                        <div>
+                          <div className="text-xs font-bold text-white">
+                            Blueprint Memory Telemetry (Layer 2)
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Tracks memory reads, authorized writes, and blocked write
+                            attempts against read-only (<code>R</code>) bindings
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-2">
+                          <span className="text-[11px] text-slate-400">
+                            Memory Reads
+                          </span>
+                          <span className="font-mono text-sm font-bold text-cyan-300">
+                            {memReads}
+                          </span>
+                        </div>
+                        <div className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center gap-2">
+                          <span className="text-[11px] text-slate-400">
+                            Memory Writes
+                          </span>
+                          <span className="font-mono text-sm font-bold text-emerald-300">
+                            {memWrites}
+                          </span>
+                        </div>
+                        <div
+                          className={`px-3 py-1.5 rounded-xl border flex items-center gap-2 ${
+                            memBlocked > 0
+                              ? "bg-rose-950/70 border-rose-600/70"
+                              : "bg-slate-950 border-slate-800"
+                          }`}
+                        >
+                          <span
+                            className={`text-[11px] ${
+                              memBlocked > 0 ? "text-rose-200" : "text-slate-400"
+                            }`}
+                          >
+                            Blocked RO Writes
+                          </span>
+                          <span
+                            className={`font-mono text-sm font-bold ${
+                              memBlocked > 0 ? "text-rose-300" : "text-slate-300"
+                            }`}
+                          >
+                            {memBlocked}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-2 gap-6">
                   {/* Per-Node / Per-Subagent Resource & Token Breakdown */}

@@ -1,0 +1,394 @@
+api_version: harnessforge/v1
+kind: AgentArchitecture
+metadata:
+  id: memory-augmented-sdlc
+  name: Memory-Augmented SDLC
+  version: 1.0.0
+  description: Memory-augmented 3-subagent SDLC pipeline combining shared semantic project memory, session
+    working memory JSON, Knowledge Graph MCP memory, private per-agent scratchpads, least-privilege read/read_write
+    enforcement, and auto-generated /recall + /remember skills.
+  tags:
+  - multi-agent
+  - memory
+  - actor-critic
+  - verified
+  author: HarnessForge Presets
+orchestrator:
+  id: root_orchestrator
+  name: Lead Orchestrator
+  role: Workflow coordinator routing tasks across Planner, Coder, and Verifier with memory recall and
+    compaction flushing
+  model: default
+  harness_models: {}
+  system_prompt: 'You are the Lead Orchestrator managing a memory-augmented SDLC pipeline. Recall prior
+    architecture decisions from `project_memory` at session start before delegating: 1. Delegate codebase
+    analysis and planning to `planner`. 2. Delegate implementation to `coder`. 3. Delegate independent
+    verification to `verifier`. 4. Loop back to `coder` on `VERDICT: FAIL` (max 3 loops); stop only on
+    `VERDICT: PASS`. Do NOT edit source code files directly; only write durable learnings to authorized
+    `read_write` memory stores.'
+  tools:
+  - read
+  - grep
+  - glob
+  - subagent
+  mcp_servers:
+  - memory-kg
+  embedded_mcp_servers: []
+  memory_access:
+  - memory_id: project_memory
+    access: read_write
+    instructions: Recall conventions on start and record milestone architectural summaries on completion.
+  - memory_id: session_notes
+    access: read_write
+    instructions: Track active subagent handoff state and task scope for the current session.
+  - memory_id: kg_memory
+    access: read_write
+    instructions: Query and record high-level module entity relationships across runs.
+  native_memory_scope: project
+  permissions:
+    allow_shell: false
+    allow_write: false
+    allow_network: false
+    allowed_commands: []
+    blocked_commands:
+    - rm -rf /
+  budgets:
+    max_turns: 45
+    max_cost_usd: 3.0
+    timeout_seconds: 600
+    context_compaction_threshold_pct: 75
+subagents:
+- id: planner
+  name: Architecture Planner
+  role_id: null
+  role: Read-only codebase researcher that consults project memory and drafts exact file-by-file change
+    plans
+  model: reasoning
+  harness_models: {}
+  system_prompt: You are the Architecture Planner in strictly read-only source mode. First recall `project_memory`
+    and `kg_memory` to avoid redundant file reads, store working hypotheses in `planner_scratchpad`, update
+    `session_notes` with the active plan, and produce a concise numbered blueprint.
+  tools:
+  - read
+  - grep
+  - glob
+  mcp_servers:
+  - code-graph
+  - memory-kg
+  embedded_mcp_servers: []
+  memory_access:
+  - memory_id: project_memory
+    access: read
+    instructions: Consult prior architectural decisions without modifying long-term shared rules.
+  - memory_id: session_notes
+    access: read_write
+    instructions: Record active plan steps and impacted file paths for downstream Coder handoff.
+  - memory_id: kg_memory
+    access: read
+    instructions: Read existing entity-relation context before running broad searches.
+  private_memory:
+  - id: planner_scratchpad
+    name: Planner Working Scratchpad
+    description: Ephemeral hypotheses and candidate dependency paths during analysis
+    backend: file
+    kind: working
+    lifetime: session
+    path: null
+    format: markdown
+    track_in_git: false
+    seed_content: ''
+    native_scope: null
+    auto_memory_enabled: null
+    mcp_server_id: null
+    max_entries: null
+    retention_policy: null
+    flush_on_compact: false
+    flush_on_stop: false
+    auto_generate_skills: false
+  native_memory_scope: project
+  permissions:
+    allow_shell: false
+    allow_write: false
+    allow_network: false
+    allowed_commands: []
+    blocked_commands:
+    - rm -rf /
+  max_turns: 12
+- id: coder
+  name: Implementation Engineer
+  role_id: null
+  role: Hands-on engineer applying planned edits, running targeted updates, and persisting verified technical
+    learnings
+  model: coding
+  harness_models: {}
+  system_prompt: You are the Implementation Engineer (`coder`). Read `session_notes` and `project_memory`
+    before editing. Implement clean code and tests, record recurring implementation patterns in `coder_notes`,
+    and flush durable bug root causes to `project_memory`.
+  tools:
+  - read
+  - write
+  - edit
+  - grep
+  - glob
+  - bash
+  mcp_servers:
+  - code-graph
+  - memory-kg
+  embedded_mcp_servers: []
+  memory_access:
+  - memory_id: project_memory
+    access: read_write
+    instructions: Persist durable codebase conventions, invariant rules, and verified root-cause lessons.
+  - memory_id: session_notes
+    access: read_write
+    instructions: Log changed files and implementation notes for Verifier inspection.
+  - memory_id: kg_memory
+    access: read_write
+    instructions: Add or update verified component entities and dependencies.
+  private_memory:
+  - id: coder_notes
+    name: Coder Procedural Notes
+    description: Reusable refactor checklists and local build/test commands for this workspace
+    backend: file
+    kind: procedural
+    lifetime: persistent
+    path: null
+    format: json
+    track_in_git: false
+    seed_content: ''
+    native_scope: null
+    auto_memory_enabled: null
+    mcp_server_id: null
+    max_entries: null
+    retention_policy: null
+    flush_on_compact: true
+    flush_on_stop: false
+    auto_generate_skills: false
+  native_memory_scope: project
+  permissions:
+    allow_shell: true
+    allow_write: true
+    allow_network: false
+    allowed_commands: []
+    blocked_commands:
+    - rm -rf /
+  max_turns: 20
+- id: verifier
+  name: QA & Verification Critic
+  role_id: null
+  role: Independent tester executing pytest and inspecting git diff with read-only shared memory access
+  model: fast
+  harness_models: {}
+  system_prompt: 'You are the independent QA & Verification Critic (`verifier`). Never modify project
+    source files or shared memory. Run `pytest -v` and `git diff`, record test regression trends in private
+    `verifier_history`, and conclude with `VERDICT: PASS` or `VERDICT: FAIL`.'
+  tools:
+  - read
+  - grep
+  - bash
+  mcp_servers:
+  - code-graph
+  - memory-kg
+  embedded_mcp_servers: []
+  memory_access:
+  - memory_id: project_memory
+    access: read
+    instructions: Check conventions against project_memory; never mutate shared project memory.
+  - memory_id: session_notes
+    access: read
+    instructions: Read Coder implementation summary to target regression verification.
+  - memory_id: kg_memory
+    access: read
+    instructions: Read graph context only.
+  private_memory:
+  - id: verifier_history
+    name: Verifier Episodic Audit Log
+    description: Private historical log of test runs, defect patterns, and pass verdicts
+    backend: file
+    kind: episodic
+    lifetime: persistent
+    path: null
+    format: markdown
+    track_in_git: false
+    seed_content: ''
+    native_scope: null
+    auto_memory_enabled: null
+    mcp_server_id: null
+    max_entries: null
+    retention_policy: null
+    flush_on_compact: false
+    flush_on_stop: true
+    auto_generate_skills: false
+  native_memory_scope: project
+  permissions:
+    allow_shell: true
+    allow_write: false
+    allow_network: false
+    allowed_commands:
+    - pytest
+    - python -m pytest
+    - git diff
+    - git status
+    blocked_commands:
+    - rm -rf /
+  max_turns: 12
+roles: []
+skills: []
+commands: []
+hooks:
+- id: enforce_orchestrator_delegation
+  event: PreToolUse
+  matcher: Write|Edit|MultiEdit
+  target_agent: root_orchestrator
+  action: block
+  command: null
+  message: Root orchestrator cannot edit source files directly; delegate code changes to coder (authorized
+    memory writes remain allowed).
+mcp_servers:
+- id: code-graph
+  description: Graph-based Code Intelligence & AST Search
+  transport: stdio
+  command: cgc
+  args:
+  - mcp
+  - start
+  cwd: null
+  url: null
+  headers: {}
+  env:
+    DEFAULT_DATABASE: falkordb
+    INDEX_SOURCE: 'true'
+- id: memory-kg
+  description: Knowledge Graph Memory Server for entities, relations, and persistent observations
+  transport: stdio
+  command: npx
+  args:
+  - -y
+  - '@modelcontextprotocol/server-memory'
+  cwd: null
+  url: null
+  headers: {}
+  env: {}
+memory_stores:
+- id: project_memory
+  name: Shared Project Memory
+  description: Long-term semantic architectural decisions, invariants, and root causes shared across runs
+  backend: file
+  kind: semantic
+  lifetime: persistent
+  path: .harness-eval/memory/project_memory.md
+  format: markdown
+  track_in_git: false
+  seed_content: ''
+  native_scope: null
+  auto_memory_enabled: null
+  mcp_server_id: null
+  max_entries: 200
+  retention_policy: Retain verified architectural decisions and recurring root causes; prune transient
+    logs.
+  flush_on_compact: true
+  flush_on_stop: true
+  auto_generate_skills: true
+- id: session_notes
+  name: Working Session Scratchpad
+  description: Structured JSON handoff log for the current run connecting Planner, Coder, and Verifier
+  backend: file
+  kind: working
+  lifetime: session
+  path: .harness-eval/memory/session_notes.json
+  format: json
+  track_in_git: false
+  seed_content: ''
+  native_scope: null
+  auto_memory_enabled: null
+  mcp_server_id: null
+  max_entries: 100
+  retention_policy: null
+  flush_on_compact: true
+  flush_on_stop: false
+  auto_generate_skills: false
+- id: kg_memory
+  name: Knowledge Graph Memory
+  description: Persistent entity-relation graph backed by the memory-kg MCP server
+  backend: mcp
+  kind: episodic
+  lifetime: persistent
+  path: null
+  format: markdown
+  track_in_git: false
+  seed_content: ''
+  native_scope: null
+  auto_memory_enabled: null
+  mcp_server_id: memory-kg
+  max_entries: null
+  retention_policy: null
+  flush_on_compact: false
+  flush_on_stop: false
+  auto_generate_skills: false
+auto_generate_memory_skills: true
+topology:
+  pattern: generator-verifier-loop
+  enforcement_mode: dual
+  entry_node: root_orchestrator
+  edges:
+  - id: e1
+    source: root_orchestrator
+    target: planner
+    condition: 'Step 1: Recall memory and produce architectural plan'
+    order: 1
+    required: true
+    max_loops: 1
+  - id: e2
+    source: planner
+    target: coder
+    condition: 'Step 2: Hand off plan and session notes for implementation'
+    order: 2
+    required: true
+    max_loops: 1
+  - id: e3
+    source: coder
+    target: verifier
+    condition: 'Step 3: Hand off code changes for independent pytest and diff QA'
+    order: 3
+    required: true
+    max_loops: 3
+  - id: e4
+    source: verifier
+    target: coder
+    condition: 'Conditional: Loop back to coder on VERDICT: FAIL (max 3 loops)'
+    order: 4
+    required: false
+    max_loops: 3
+    edge_type: loopback
+visual_layout:
+  nodes:
+    root_orchestrator:
+      x: 380.0
+      y: 40.0
+    planner:
+      x: 80.0
+      y: 260.0
+    coder:
+      x: 380.0
+      y: 260.0
+    verifier:
+      x: 680.0
+      y: 260.0
+    enforce_orchestrator_delegation:
+      x: 980.0
+      y: 40.0
+    mcp:code-graph:
+      x: 980.0
+      y: 200.0
+    mcp:memory-kg:
+      x: 980.0
+      y: 340.0
+    memory:project_memory:
+      x: 980.0
+      y: 500.0
+    memory:session_notes:
+      x: 1260.0
+      y: 500.0
+    memory:kg_memory:
+      x: 980.0
+      y: 640.0

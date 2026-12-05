@@ -50,6 +50,7 @@ from app.patterns import build_blueprint_from_pattern, list_pattern_definitions
 from app.runner.executor import start_execution_run
 from app.schemas.blueprint import (
     AgentArchitecture,
+    AgentMemoryBinding,
     BlueprintMetadata,
     CANONICAL_TOPOLOGY_PATTERNS,
     CommandSpec,
@@ -57,7 +58,10 @@ from app.schemas.blueprint import (
     HookSpec,
     LEGACY_TOPOLOGY_PATTERNS,
     MCPServerSpec,
+    MemoryStoreSpec,
     NodePosition,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
     OrchestratorSpec,
     RoleSpec,
     SkillSpec,
@@ -263,6 +267,30 @@ def _summarize_blueprint_mcps(bp: AgentArchitecture) -> Dict[str, Any]:
     }
 
 
+def _summarize_blueprint_memory(bp: AgentArchitecture) -> Dict[str, Any]:
+    """Summarize shared/private memory stores, bindings, and compaction settings for a blueprint."""
+    all_agents = [bp.orchestrator, *bp.subagents]
+    return {
+        "memory_stores": [m.id for m in bp.memory_stores],
+        "auto_generate_memory_skills": bp.auto_generate_memory_skills,
+        "context_compaction_threshold_pct": bp.orchestrator.budgets.context_compaction_threshold_pct,
+        "agent_memory_bindings": {
+            ag.id: [
+                {
+                    "memory_id": b.store.id,
+                    "access": b.access,
+                    "is_private": b.is_private,
+                    "backend": b.store.backend,
+                    "resolved_path": b.resolved_path,
+                }
+                for b in effective_memory_bindings_for_agent(bp, ag.id)
+            ]
+            for ag in all_agents
+            if effective_memory_bindings_for_agent(bp, ag.id) or ag.native_memory_scope
+        },
+    }
+
+
 def _find_agent_in_blueprint(bp: AgentArchitecture, agent_id: str) -> Any:
     clean = (agent_id or "").strip()
     if not clean:
@@ -316,6 +344,51 @@ def _place_independent_mcp_layout_node(
         bp.visual_layout.nodes[layout_key] = NodePosition(
             x=680.0,
             y=300.0 + max(0, len(bp.mcp_servers) - 1) * 130.0,
+        )
+
+
+def _remove_memory_layout_node(bp: AgentArchitecture, memory_id: str) -> None:
+    bp.visual_layout.nodes.pop(f"memory:{memory_id}", None)
+    non_mem_ids = (
+        {bp.orchestrator.id}
+        | {sa.id for sa in bp.subagents}
+        | {sk.id for sk in bp.skills}
+        | {hk.id for hk in bp.hooks}
+        | {srv.id for srv in bp.mcp_servers}
+    )
+    if memory_id not in non_mem_ids:
+        bp.visual_layout.nodes.pop(memory_id, None)
+
+
+def _place_memory_layout_node(
+    bp: AgentArchitecture,
+    memory_id: str,
+    near_agent_id: Optional[str] = None,
+) -> None:
+    layout_key = f"memory:{memory_id}"
+    if near_agent_id:
+        if near_agent_id == bp.orchestrator.id:
+            agent_pos = (
+                bp.visual_layout.nodes.get(f"orchestrator:{near_agent_id}")
+                or bp.visual_layout.nodes.get(near_agent_id)
+            )
+        else:
+            agent_pos = (
+                bp.visual_layout.nodes.get(f"subagent:{near_agent_id}")
+                or bp.visual_layout.nodes.get(near_agent_id)
+            )
+        if agent_pos is not None:
+            bp.visual_layout.nodes[layout_key] = NodePosition(
+                x=agent_pos.x + 260.0,
+                y=agent_pos.y + 150.0,
+            )
+            return
+    if layout_key not in bp.visual_layout.nodes:
+        mcp_count = len(bp.mcp_servers)
+        mem_start_y = 300.0 + mcp_count * 140.0 + (40.0 if mcp_count else 0.0)
+        bp.visual_layout.nodes[layout_key] = NodePosition(
+            x=680.0,
+            y=mem_start_y + max(0, len(bp.memory_stores) - 1) * 140.0,
         )
 
 
@@ -378,7 +451,9 @@ def _ensure_visual_layout(
     sk_ids = {sk.id for sk in bp.skills}
     hk_ids = {hk.id for hk in bp.hooks}
     indep_mcp_ids = {srv.id for srv in bp.mcp_servers}
+    shared_mem_ids = {m.id for m in bp.memory_stores}
     non_mcp_ids = {orch_id} | sa_ids | sk_ids | hk_ids
+    non_mem_ids = non_mcp_ids | indep_mcp_ids
 
     valid_keys: set[str] = {
         orch_id,
@@ -391,6 +466,8 @@ def _ensure_visual_layout(
         *(f"hook:{hid}" for hid in hk_ids),
         *(f"mcp:{mid}" for mid in indep_mcp_ids),
         *(mid for mid in indep_mcp_ids if mid not in non_mcp_ids),
+        *(f"memory:{mid}" for mid in shared_mem_ids),
+        *(mid for mid in shared_mem_ids if mid not in non_mem_ids),
     }
 
     if preserve_existing and not bp.visual_layout.nodes and existing_layout and existing_layout.nodes:
@@ -434,6 +511,13 @@ def _ensure_visual_layout(
             key = prefixed if srv.id in non_mcp_ids else srv.id
             nodes[key] = NodePosition(x=680.0, y=300.0 + idx * 140.0)
 
+    mem_start_y = 300.0 + len(bp.mcp_servers) * 140.0 + (40.0 if bp.mcp_servers else 0.0)
+    for idx, mem in enumerate(bp.memory_stores):
+        prefixed = f"memory:{mem.id}"
+        has_unprefixed = mem.id in nodes and mem.id not in non_mem_ids
+        if prefixed not in nodes and not has_unprefixed:
+            nodes[prefixed] = NodePosition(x=680.0, y=mem_start_y + idx * 140.0)
+
 
 def _collect_blueprint_warnings(
     bp: AgentArchitecture,
@@ -445,12 +529,39 @@ def _collect_blueprint_warnings(
     role_ids = {r.id for r in bp.roles}
     skill_ids = {sk.id for sk in bp.skills}
     top_mcp_ids = {srv.id for srv in bp.mcp_servers}
+    shared_mem_ids = {m.id for m in bp.memory_stores}
 
     for ag in [bp.orchestrator, *bp.subagents]:
         for mid in ag.mcp_servers:
             if mid not in top_mcp_ids:
                 warnings.append(
                     f"Agent '{ag.id}' references unresolved independent MCP server '{mid}' not defined in top-level mcp_servers."
+                )
+        ag_private_ids = {pm.id for pm in ag.private_memory}
+        ag_emb_ids = {em.id for em in ag.embedded_mcp_servers}
+        for binding in ag.memory_access:
+            if binding.memory_id not in shared_mem_ids and binding.memory_id not in ag_private_ids:
+                warnings.append(
+                    f"Agent '{ag.id}' references unknown memory store '{binding.memory_id}'."
+                )
+        for pm in ag.private_memory:
+            if pm.backend == "mcp":
+                if not pm.mcp_server_id:
+                    warnings.append(
+                        f"Private MCP memory store '{pm.id}' on agent '{ag.id}' has empty mcp_server_id."
+                    )
+                elif pm.mcp_server_id not in top_mcp_ids and pm.mcp_server_id not in ag_emb_ids:
+                    warnings.append(
+                        f"Private MCP memory store '{pm.id}' on agent '{ag.id}' references unresolved MCP server '{pm.mcp_server_id}'."
+                    )
+
+    for mem in bp.memory_stores:
+        if mem.backend == "mcp":
+            if not mem.mcp_server_id:
+                warnings.append(f"Shared MCP memory store '{mem.id}' has empty mcp_server_id.")
+            elif mem.mcp_server_id not in top_mcp_ids:
+                warnings.append(
+                    f"Shared MCP memory store '{mem.id}' references unresolved top-level MCP server '{mem.mcp_server_id}'."
                 )
 
     for sa in bp.subagents:
@@ -526,6 +637,7 @@ def _build_blueprint_response_payload(
         "warnings": warnings if warnings is not None else [],
         "yaml": clean_yaml,
         **_summarize_blueprint_mcps(bp),
+        **_summarize_blueprint_memory(bp),
     }
     if saved is not None:
         payload["saved"] = saved
@@ -785,6 +897,7 @@ def inspect_blueprint(blueprint_id: str) -> str:
             "topology": bp.topology.model_dump(mode="json"),
             "blueprint": bp.model_dump(mode="json"),
             **_summarize_blueprint_mcps(bp),
+            **_summarize_blueprint_memory(bp),
         },
         indent=2,
     )
@@ -969,6 +1082,8 @@ def describe_and_build_system(
     visual_layout_json: Union[Dict[str, Any], str] = "",
     save: bool = True,
     pattern_config_json: Union[Dict[str, Any], str] = "",
+    memory_stores_json: Union[List[Dict[str, Any]], str] = "",
+    auto_generate_memory_skills: Optional[bool] = None,
 ) -> str:
     """Design and build a HarnessForge AgentArchitecture blueprint from a description or full custom specification.
 
@@ -1033,6 +1148,7 @@ def describe_and_build_system(
         tags_override = _parse_json_or_obj(tags_json, "tags_json", (list,))
         layout_override = _parse_json_or_obj(visual_layout_json, "visual_layout_json", (dict,))
         pattern_config_override = _parse_json_or_obj(pattern_config_json, "pattern_config_json", (dict,))
+        memory_stores_override = _parse_json_or_obj(memory_stores_json, "memory_stores_json", (list,))
         raw_indep_primary = _parse_json_or_obj(
             independent_mcp_servers_json, "independent_mcp_servers_json", (dict, list)
         )
@@ -1458,6 +1574,9 @@ def describe_and_build_system(
                 "tools": base_orch_raw["tools"] if "tools" in base_orch_raw else ["read", "grep", "glob", "subagent"],
                 "mcp_servers": base_orch_raw["mcp_servers"] if "mcp_servers" in base_orch_raw else [],
                 "embedded_mcp_servers": base_orch_raw.get("embedded_mcp_servers", []),
+                "memory_access": base_orch_raw.get("memory_access", []),
+                "private_memory": base_orch_raw.get("private_memory", []),
+                "native_memory_scope": base_orch_raw.get("native_memory_scope"),
                 "permissions": base_orch_raw.get("permissions") or {"allow_shell": False, "allow_write": False, "allow_network": False},
                 "budgets": base_orch_raw.get("budgets") or {"max_turns": 40, "max_cost_usd": 3.0, "timeout_seconds": 600},
             }
@@ -1567,6 +1686,17 @@ def describe_and_build_system(
         if layout_override is not None:
             layout_payload = _deep_merge_dicts(layout_payload, layout_override)
 
+        memory_stores_list = (
+            memory_stores_override
+            if memory_stores_override is not None
+            else (base_spec.get("memory_stores") if "memory_stores" in base_spec else [])
+        )
+        auto_gen_mem_skills = (
+            auto_generate_memory_skills
+            if auto_generate_memory_skills is not None
+            else bool(base_spec.get("auto_generate_memory_skills", False))
+        )
+
         raw_arch: Dict[str, Any] = {
             "api_version": str(base_spec.get("api_version") or "harnessforge/v1"),
             "kind": str(base_spec.get("kind") or "AgentArchitecture"),
@@ -1585,6 +1715,8 @@ def describe_and_build_system(
             "commands": commands_list,
             "hooks": hooks_list,
             "mcp_servers": base_top_mcps,
+            "memory_stores": memory_stores_list,
+            "auto_generate_memory_skills": auto_gen_mem_skills,
             "topology": {
                 "pattern": pattern_val,
                 "enforcement_mode": enf_val,
@@ -1800,7 +1932,7 @@ def update_blueprint(
             return json.dumps({"status": "error", "message": str(exc), "errors": _format_validation_errors(exc)})
 
     base_dict = existing_bp.model_dump(mode="python")
-    top_list_fields = ("subagents", "roles", "skills", "commands", "hooks", "mcp_servers")
+    top_list_fields = ("subagents", "roles", "skills", "commands", "hooks", "mcp_servers", "memory_stores")
 
     merged_dict = _deep_merge_dicts(base_dict, {k: v for k, v in patch_dict.items() if k not in top_list_fields})
     for list_field in top_list_fields:
@@ -2422,6 +2554,343 @@ def remove_blueprint_mcp_server(
             "detached_only": detach_only,
             "yaml": clean_yaml,
             **_summarize_blueprint_mcps(saved_bp),
+        },
+        indent=2,
+    )
+
+
+@mcp_server.tool()
+def upsert_blueprint_memory(
+    blueprint_id: str,
+    memory_id: str,
+    scope: str = "shared",
+    owner_agent_id: str = "",
+    backend: str = "file",
+    kind: str = "semantic",
+    lifetime: str = "persistent",
+    path: str = "",
+    format: str = "markdown",
+    track_in_git: bool = False,
+    seed_content: str = "",
+    native_scope: str = "",
+    auto_memory_enabled: Optional[bool] = None,
+    mcp_server_id: str = "",
+    max_entries: Optional[int] = None,
+    retention_policy: str = "",
+    flush_on_compact: bool = False,
+    flush_on_stop: bool = False,
+    auto_generate_skills: bool = False,
+    name: str = "",
+    description: str = "",
+    agent_bindings_json: Union[List[Dict[str, Any]], Dict[str, str], str] = "",
+    auto_generate_memory_skills: Optional[bool] = None,
+) -> str:
+    """Create or update a shared or agent-private memory store on an existing blueprint, including least-privilege agent bindings.
+
+    Args:
+        blueprint_id: Target blueprint ID.
+        memory_id: Safe slug ID for the memory store (e.g. 'project_memory', 'agent_scratchpad').
+        scope: 'shared' (top-level blueprint.memory_stores) or 'private' (owner_agent.private_memory).
+        owner_agent_id: Required agent ID when scope=='private' (supports 'orchestrator' alias); optional layout anchor for shared stores.
+        backend: Storage backend ('file', 'native', or 'mcp').
+        kind: Cognitive memory type ('semantic', 'episodic', 'working', or 'procedural').
+        lifetime: Retention lifetime ('persistent' or 'session').
+        path: Optional project-relative file path for file/native stores (defaults to .harness-eval/memory/...).
+        format: File serialization format ('markdown' or 'json').
+        track_in_git: If True, changes to non-.harness-eval memory paths are kept in benchmark diffs.
+        seed_content: Initial template content written if file does not yet exist.
+        native_scope: Optional native harness memory scope ('project', 'user', 'local').
+        auto_memory_enabled: Optional toggle for native harness auto-memory (e.g. Claude autoMemoryEnabled).
+        mcp_server_id: MCP server ID when backend=='mcp'.
+        max_entries: Optional max entry cap (1..10000).
+        retention_policy: Optional human-readable retention rule string.
+        flush_on_compact: Remind/instruct agents to flush unsaved durable memory before compaction.
+        flush_on_stop: Remind/instruct agents to flush durable memory before session stop.
+        auto_generate_skills: Synthesize /recall & /remember skills for agents bound to this store.
+        name: Human-readable title (defaults to memory_id).
+        description: Purpose summary for the memory store.
+        agent_bindings_json: Optional JSON/dict (`{agent_id: "read"|"read_write"}`) or list (`[{"agent_id": ..., "access": "read"|"read_write", "instructions": ...}]`).
+        auto_generate_memory_skills: Optional blueprint-level flag override.
+
+    Returns:
+        JSON status, resolved_path, warnings, memory summary, and updated YAML.
+    """
+    _ensure_backend_ready()
+    try:
+        clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+
+    found = _storage_get_blueprint(clean_bp_id)
+    if not found:
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
+    bp, _, _ = found
+
+    norm_scope = (scope or "shared").strip().lower()
+    if norm_scope not in ("shared", "private"):
+        return json.dumps({"status": "error", "message": "scope must be 'shared' or 'private'."})
+
+    target_owner = None
+    if owner_agent_id.strip():
+        target_owner = _find_agent_in_blueprint(bp, owner_agent_id)
+        if target_owner is None:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Agent `{owner_agent_id}` not found in blueprint `{clean_bp_id}`.",
+                }
+            )
+    elif norm_scope == "private":
+        return json.dumps({"status": "error", "message": "owner_agent_id is required when scope=='private'."})
+
+    try:
+        store = MemoryStoreSpec(
+            id=memory_id,
+            name=name,
+            description=description,
+            backend=backend,  # type: ignore[arg-type]
+            kind=kind,  # type: ignore[arg-type]
+            lifetime=lifetime,  # type: ignore[arg-type]
+            path=path or None,
+            format=format,  # type: ignore[arg-type]
+            track_in_git=track_in_git,
+            seed_content=seed_content,
+            native_scope=native_scope or None,  # type: ignore[arg-type]
+            auto_memory_enabled=auto_memory_enabled,
+            mcp_server_id=mcp_server_id or None,
+            max_entries=max_entries,
+            retention_policy=retention_policy or None,
+            flush_on_compact=flush_on_compact,
+            flush_on_stop=flush_on_stop,
+            auto_generate_skills=auto_generate_skills,
+        )
+    except (ValidationError, ValueError) as exc:
+        return json.dumps(
+            {
+                "status": "error",
+                "message": f"Invalid memory store specification: {exc}",
+                "errors": _format_validation_errors(exc),
+            }
+        )
+
+    parsed_bindings: List[tuple[Any, AgentMemoryBinding]] = []
+    try:
+        raw_bindings = _parse_json_or_obj(agent_bindings_json, "agent_bindings_json", (list, dict))
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+
+    if isinstance(raw_bindings, dict):
+        for ag_key, mode in raw_bindings.items():
+            ag_obj = _find_agent_in_blueprint(bp, str(ag_key))
+            if ag_obj is None:
+                return json.dumps({"status": "error", "message": f"Unknown agent `{ag_key}` in agent_bindings_json."})
+            parsed_bindings.append(
+                (ag_obj, AgentMemoryBinding(memory_id=store.id, access=str(mode)))  # type: ignore[arg-type]
+            )
+    elif isinstance(raw_bindings, list):
+        for entry in raw_bindings:
+            if not isinstance(entry, dict) or not entry.get("agent_id"):
+                return json.dumps({"status": "error", "message": "Each list entry in agent_bindings_json must include 'agent_id'."})
+            ag_obj = _find_agent_in_blueprint(bp, str(entry["agent_id"]))
+            if ag_obj is None:
+                return json.dumps({"status": "error", "message": f"Unknown agent `{entry['agent_id']}` in agent_bindings_json."})
+            try:
+                parsed_bindings.append(
+                    (
+                        ag_obj,
+                        AgentMemoryBinding(
+                            memory_id=store.id,
+                            access=str(entry.get("access") or "read_write"),  # type: ignore[arg-type]
+                            instructions=str(entry.get("instructions") or ""),
+                        ),
+                    )
+                )
+            except (ValidationError, ValueError) as exc:
+                return json.dumps({"status": "error", "message": f"Invalid binding: {exc}", "errors": _format_validation_errors(exc)})
+
+    if norm_scope == "private" and target_owner is not None:
+        replaced = False
+        updated_priv: List[MemoryStoreSpec] = []
+        for pm in target_owner.private_memory:
+            if pm.id == store.id:
+                updated_priv.append(store)
+                replaced = True
+            else:
+                updated_priv.append(pm)
+        if not replaced:
+            updated_priv.append(store)
+        target_owner.private_memory = updated_priv
+        resolved_path = resolve_effective_memory_path(store, owner_agent_id=target_owner.id)
+    else:
+        replaced = False
+        updated_shared: List[MemoryStoreSpec] = []
+        for sm in bp.memory_stores:
+            if sm.id == store.id:
+                updated_shared.append(store)
+                replaced = True
+            else:
+                updated_shared.append(sm)
+        if not replaced:
+            updated_shared.append(store)
+        bp.memory_stores = updated_shared
+        _place_memory_layout_node(
+            bp,
+            store.id,
+            near_agent_id=target_owner.id if target_owner is not None else None,
+        )
+        resolved_path = resolve_effective_memory_path(store)
+
+    for ag_obj, binding in parsed_bindings:
+        ag_obj.memory_access = [
+            *[b for b in ag_obj.memory_access if b.memory_id != store.id],
+            binding,
+        ]
+
+    if auto_generate_memory_skills is not None:
+        bp.auto_generate_memory_skills = bool(auto_generate_memory_skills)
+
+    bp.normalize_topology_edges()
+    warnings = _collect_blueprint_warnings(bp)
+    saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
+    return json.dumps(
+        {
+            "status": "success",
+            "blueprint_id": saved_bp.metadata.id,
+            "memory_id": store.id,
+            "scope": norm_scope,
+            "owner_agent_id": target_owner.id if (norm_scope == "private" and target_owner is not None) else None,
+            "resolved_path": resolved_path,
+            "warnings": warnings,
+            "yaml": clean_yaml,
+            **_summarize_blueprint_memory(saved_bp),
+        },
+        indent=2,
+    )
+
+
+@mcp_server.tool()
+def remove_blueprint_memory(
+    blueprint_id: str,
+    memory_id: str,
+    scope: str = "auto",
+    owner_agent_id: str = "",
+    detach_only: bool = False,
+) -> str:
+    """Remove a shared/private memory store or detach an agent binding from an existing blueprint.
+
+    Args:
+        blueprint_id: Target blueprint ID.
+        memory_id: ID of the memory store to remove or detach.
+        scope: 'auto', 'shared', or 'private'.
+        owner_agent_id: Target agent ID when removing private memory or detaching a shared binding from one agent.
+        detach_only: When True on a shared store, only removes `memory_access` binding(s) without deleting the shared store.
+
+    Returns:
+        JSON status, memory summary, and updated YAML.
+    """
+    _ensure_backend_ready()
+    try:
+        clean_bp_id = validate_safe_slug_id(blueprint_id, "blueprint")
+        clean_mem_id = validate_safe_slug_id(memory_id, "memory_store")
+    except ValueError as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+
+    found = _storage_get_blueprint(clean_bp_id)
+    if not found:
+        return json.dumps({"status": "error", "message": f"Blueprint `{clean_bp_id}` not found."})
+    bp, _, _ = found
+
+    all_agents = [bp.orchestrator, *bp.subagents]
+    target_agent = None
+    if owner_agent_id.strip():
+        target_agent = _find_agent_in_blueprint(bp, owner_agent_id)
+        if target_agent is None:
+            return json.dumps({"status": "error", "message": f"Agent `{owner_agent_id}` not found in blueprint `{clean_bp_id}`."})
+
+    norm_scope = (scope or "auto").strip().lower()
+    if norm_scope not in ("auto", "shared", "private"):
+        return json.dumps({"status": "error", "message": "scope must be 'auto', 'shared', or 'private'."})
+
+    in_shared = any(m.id == clean_mem_id for m in bp.memory_stores)
+    priv_owners = [
+        ag
+        for ag in ([target_agent] if target_agent is not None else all_agents)
+        if any(pm.id == clean_mem_id for pm in ag.private_memory)
+    ]
+
+    effective_scope = norm_scope
+    if effective_scope == "auto":
+        if target_agent is not None and priv_owners:
+            effective_scope = "private"
+        elif in_shared:
+            effective_scope = "shared"
+        elif priv_owners:
+            effective_scope = "private"
+        else:
+            return json.dumps({"status": "error", "message": f"Memory store `{clean_mem_id}` not found in blueprint `{clean_bp_id}`."})
+
+    if effective_scope == "private":
+        if not priv_owners:
+            return json.dumps({"status": "error", "message": f"Private memory `{clean_mem_id}` not found."})
+        if target_agent is None and len(priv_owners) > 1:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Private memory `{clean_mem_id}` exists on multiple agents ({[a.id for a in priv_owners]}); specify owner_agent_id.",
+                }
+            )
+        owner = priv_owners[0]
+        owner.private_memory = [pm for pm in owner.private_memory if pm.id != clean_mem_id]
+        owner.memory_access = [b for b in owner.memory_access if b.memory_id != clean_mem_id]
+        saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
+        return json.dumps(
+            {
+                "status": "success",
+                "blueprint_id": saved_bp.metadata.id,
+                "memory_id": clean_mem_id,
+                "scope": "private",
+                "owner_agent_id": owner.id,
+                "detached_only": False,
+                "yaml": clean_yaml,
+                **_summarize_blueprint_memory(saved_bp),
+            },
+            indent=2,
+        )
+
+    if not in_shared:
+        return json.dumps({"status": "error", "message": f"Shared memory store `{clean_mem_id}` not found."})
+
+    if detach_only:
+        targets = [target_agent] if target_agent is not None else all_agents
+        removed_binding = False
+        for ag in targets:
+            before_len = len(ag.memory_access)
+            ag.memory_access = [b for b in ag.memory_access if b.memory_id != clean_mem_id]
+            if len(ag.memory_access) < before_len:
+                removed_binding = True
+        if not removed_binding and target_agent is not None:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "message": f"Agent `{target_agent.id}` is not bound to shared memory `{clean_mem_id}`.",
+                }
+            )
+    else:
+        bp.memory_stores = [m for m in bp.memory_stores if m.id != clean_mem_id]
+        for ag in all_agents:
+            ag.memory_access = [b for b in ag.memory_access if b.memory_id != clean_mem_id]
+        _remove_memory_layout_node(bp, clean_mem_id)
+
+    saved_bp, clean_yaml, _ = _storage_save_blueprint(bp)
+    return json.dumps(
+        {
+            "status": "success",
+            "blueprint_id": saved_bp.metadata.id,
+            "memory_id": clean_mem_id,
+            "scope": "shared",
+            "detached_only": detach_only,
+            "yaml": clean_yaml,
+            **_summarize_blueprint_memory(saved_bp),
         },
         indent=2,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -516,6 +517,69 @@ def run_deterministic_verifiers(
                         if passed
                         else f"No valid Mermaid workflow diagrams found in '{target.name}'"
                     )
+
+            elif check.type == "memory_updated":
+                tc_path = sandbox_dir / ".harness-eval" / "topology_config.json"
+                seed_hashes: Dict[str, str] = {}
+                if tc_path.exists():
+                    try:
+                        tc_data = json_loads_sanitized(read_text_sanitized(tc_path))
+                        if isinstance(tc_data, dict) and isinstance(tc_data.get("memory_seed_hashes"), dict):
+                            seed_hashes = {
+                                re.sub(r"^(?:\./)+", "", str(k).replace("\\", "/")): str(v)
+                                for k, v in tc_data["memory_seed_hashes"].items()
+                            }
+                    except Exception:
+                        seed_hashes = {}
+
+                def _file_is_updated(rel_p: str, target_p: Path) -> Tuple[bool, str]:
+                    if not target_p.exists() or not target_p.is_file():
+                        return False, f"Memory file '{rel_p}' does not exist"
+                    content = read_text_sanitized(target_p)
+                    curr_hash = hashlib.sha256(
+                        content.replace("\r\n", "\n").encode("utf-8", errors="replace")
+                    ).hexdigest()
+                    seed_hash = seed_hashes.get(rel_p)
+                    if seed_hash:
+                        if curr_hash == seed_hash:
+                            return False, f"Memory file '{rel_p}' matches initial seed hash (unmodified)"
+                    elif not content.strip():
+                        return False, f"Memory file '{rel_p}' is empty"
+                    if check.pattern and not re.search(check.pattern, content):
+                        return False, f"Memory file '{rel_p}' does not match required pattern `{check.pattern}`"
+                    return True, f"Memory file '{rel_p}' was updated beyond initial seed"
+
+                if check.target_path:
+                    norm_rel = re.sub(r"^(?:\./)+", "", check.target_path.strip().replace("\\", "/"))
+                    target_file = sandbox_dir / norm_rel
+                    passed, output = _file_is_updated(norm_rel, target_file)
+                else:
+                    candidate_rels = list(seed_hashes.keys())
+                    if not candidate_rels:
+                        mem_dir = sandbox_dir / ".harness-eval" / "memory"
+                        if mem_dir.is_dir():
+                            candidate_rels = [
+                                str(p.relative_to(sandbox_dir)).replace("\\", "/")
+                                for p in sorted(mem_dir.rglob("*"))
+                                if p.is_file()
+                            ]
+                        if (sandbox_dir / "MEMORY.md").is_file():
+                            candidate_rels.append("MEMORY.md")
+                    if not candidate_rels:
+                        passed = False
+                        output = "No seeded or default memory files found in sandbox"
+                    else:
+                        passed = False
+                        msgs: List[str] = []
+                        for rel_cand in candidate_rels:
+                            ok_one, msg_one = _file_is_updated(rel_cand, sandbox_dir / rel_cand)
+                            msgs.append(msg_one)
+                            if ok_one:
+                                passed = True
+                                output = msg_one
+                                break
+                        if not passed:
+                            output = "; ".join(msgs)
 
         except subprocess.TimeoutExpired:
             passed = False

@@ -57,6 +57,26 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
 
 def blueprint_to_yaml(blueprint: AgentArchitecture) -> str:
     data = sanitize_unicode_data(blueprint.model_dump(mode="json"))
+    if not data.get("memory_stores"):
+        data.pop("memory_stores", None)
+    if not data.get("auto_generate_memory_skills"):
+        data.pop("auto_generate_memory_skills", None)
+
+    def _compact_agent_memory_fields(agent_dict: Any) -> None:
+        if not isinstance(agent_dict, dict):
+            return
+        if not agent_dict.get("memory_access"):
+            agent_dict.pop("memory_access", None)
+        if not agent_dict.get("private_memory"):
+            agent_dict.pop("private_memory", None)
+        if agent_dict.get("native_memory_scope") is None:
+            agent_dict.pop("native_memory_scope", None)
+
+    _compact_agent_memory_fields(data.get("orchestrator"))
+    if isinstance(data.get("subagents"), list):
+        for sa in data["subagents"]:
+            _compact_agent_memory_fields(sa)
+
     topo = data.get("topology")
     if isinstance(topo, dict):
         compacted_cfg = compact_pattern_config_dict(

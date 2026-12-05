@@ -22,8 +22,10 @@ from app.runner.sandbox import extract_sandbox_git_diff
 from app.runner.transcript_parsers import ingest_local_telemetry_jsonl
 from app.schemas.blueprint import (
     AgentArchitecture,
+    AgentMemoryBinding,
     AgentPermissions,
     HookSpec,
+    MemoryStoreSpec,
     NodePosition,
     SubagentSpec,
     TopologyEdge,
@@ -420,6 +422,63 @@ def generate_advisor_suggestion(run_id: str) -> AdvisorSuggestion:
             if "Keep your output under 250 words" not in sa.system_prompt:
                 sa.system_prompt = sa.system_prompt.rstrip() + "\nKeep your output under 250 words with exact file and line references."
             changes_made.append(f"Tuned read-only subagent `{sa.id}` (`max_turns: 10` + concise output constraint)")
+
+    # Diagnosis 5: Recommend persistent shared memory when redundant reads or multi-agent token concentration occurs
+    high_token_share = (
+        len(ev.trajectory.per_node_breakdown) > 1
+        and any(nb.token_share_pct > 70.0 for nb in ev.trajectory.per_node_breakdown)
+    )
+    if not proposed_bp.has_memory_configuration() and (
+        ev.trajectory.redundant_reads_count >= 3 or high_token_share
+    ):
+        diagnoses.append(
+            AdvisorDiagnosisItem(
+                severity="optimization",
+                target_component="memory_stores",
+                finding=(
+                    "High redundant file reads or >70% single-node context concentration detected without persistent blueprint memory."
+                ),
+                recommendation=(
+                    "Add a shared persistent `project_memory` store with least-privilege read/read_write bindings "
+                    "and lower `context_compaction_threshold_pct` to 70% with flush_on_compact enabled."
+                ),
+            )
+        )
+        proposed_bp.memory_stores.append(
+            MemoryStoreSpec(
+                id="project_memory",
+                name="Project Memory",
+                description="Shared architectural conventions, root causes, and cross-run findings.",
+                backend="file",
+                kind="semantic",
+                lifetime="persistent",
+                format="markdown",
+                flush_on_compact=True,
+                auto_generate_skills=True,
+            )
+        )
+        proposed_bp.auto_generate_memory_skills = True
+        proposed_bp.orchestrator.memory_access.append(
+            AgentMemoryBinding(
+                memory_id="project_memory",
+                access="read_write",
+                instructions="Recall prior decisions at session start and persist concise cross-run summaries.",
+            )
+        )
+        for sa in proposed_bp.subagents:
+            sa_access = "read_write" if sa.permissions.allow_write else "read"
+            sa.memory_access.append(
+                AgentMemoryBinding(
+                    memory_id="project_memory",
+                    access=sa_access,  # type: ignore[arg-type]
+                )
+            )
+        proposed_bp.visual_layout.nodes["memory:project_memory"] = NodePosition(x=680.0, y=440.0)
+        if proposed_bp.orchestrator.budgets.context_compaction_threshold_pct > 70:
+            proposed_bp.orchestrator.budgets.context_compaction_threshold_pct = 70
+        changes_made.append(
+            "Added persistent shared `project_memory` store with least-privilege agent bindings and 70% compaction threshold"
+        )
 
     if not changes_made:
         diagnoses.append(

@@ -24,6 +24,7 @@ class VerificationCheck(SanitizedBaseModel):
         "user_story_invest_check",
         "markdown_sections_present",
         "mermaid_diagram_valid",
+        "memory_updated",
     ] = Field(default="command_exit_code")
     command: Optional[str] = Field(
         default=None,

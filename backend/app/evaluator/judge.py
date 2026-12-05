@@ -37,6 +37,24 @@ def _build_judge_prompt(
     pattern_cfg_line = (
         f"Pattern Config: {json_dumps_sanitized(pattern_cfg)}\n" if pattern_cfg else ""
     )
+    if blueprint.has_memory_configuration():
+        store_summaries = ", ".join(
+            f"{m.id} ({m.backend}/{m.kind}/{m.lifetime})" for m in blueprint.memory_stores
+        ) or "agent-private/native only"
+        memory_section = (
+            "## Memory Architecture & Usage:\n"
+            f"- Configured Stores: {store_summaries}\n"
+            f"- Context Compaction Threshold: {blueprint.orchestrator.budgets.context_compaction_threshold_pct}%\n"
+            f"- Auto-Generate Memory Skills: {blueprint.auto_generate_memory_skills}\n"
+            f"- Observed Memory Telemetry: reads={trajectory.memory_reads_count}, "
+            f"writes={trajectory.memory_writes_count}, blocked_writes={trajectory.memory_blocked_writes_count}\n\n"
+        )
+    else:
+        memory_section = (
+            "## Memory Architecture & Usage:\n"
+            f"- No memory stores configured; memory reads={trajectory.memory_reads_count}, "
+            f"writes={trajectory.memory_writes_count}.\n\n"
+        )
     return (
         "You are an expert Agentic Architecture Judge evaluating a coding harness execution.\n\n"
         f"## Architecture: {blueprint.metadata.name} ({blueprint.metadata.id})\n"
@@ -48,6 +66,7 @@ def _build_judge_prompt(
         f"- Topology Adherence: {trajectory.topology_adherence_score * 100:.1f}%\n"
         f"- Total Tokens: {trajectory.total_tokens} (${trajectory.total_cost_usd:.4f})\n"
         f"- Handoffs: {trajectory.handoffs_count}, Failed Tools: {trajectory.failed_tool_calls}\n\n"
+        f"{memory_section}"
         f"## Git Diff:\n```diff\n{git_diff[:3000]}\n```\n\n"
         f"## Rubric Dimensions:\n{rubric_json}\n\n"
         "Respond ONLY with valid JSON matching keys: "

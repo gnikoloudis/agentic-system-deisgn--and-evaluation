@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -35,7 +36,12 @@ from app.runner.sandbox import (
     resolve_workspace_source,
 )
 from app.runner.transcript_parsers import estimate_cost_usd, parse_stream_json_line
-from app.schemas.blueprint import AgentArchitecture, HarnessType
+from app.schemas.blueprint import (
+    AgentArchitecture,
+    HarnessType,
+    effective_memory_bindings_for_agent,
+    resolve_effective_memory_path,
+)
 from app.schemas.evaluation import (
     ClearStaleRunsResponse,
     PreflightCheckItem,
@@ -973,6 +979,46 @@ async def _run_architecture_simulation(
     )
     await asyncio.sleep(0.12)
 
+    if blueprint.has_memory_configuration():
+        orch_mem_bindings = [
+            b for b in effective_memory_bindings_for_agent(blueprint, blueprint.orchestrator.id) if b.resolved_path
+        ]
+        if not orch_mem_bindings and blueprint.memory_stores:
+            first_m = blueprint.memory_stores[0]
+            first_p = resolve_effective_memory_path(first_m)
+            if first_p:
+                read_store_id, read_path = first_m.id, first_p
+            else:
+                read_store_id, read_path = None, None
+        elif orch_mem_bindings:
+            read_store_id, read_path = orch_mem_bindings[0].store.id, orch_mem_bindings[0].resolved_path
+        else:
+            read_store_id, read_path = None, None
+        if read_store_id and read_path:
+            event_bus.publish(
+                TelemetryEvent(
+                    run_id=run_id,
+                    timestamp=utc_now_iso(),
+                    source="hook",
+                    event_type="PostToolUse",
+                    agent_id=blueprint.orchestrator.id,
+                    tool_name="Read",
+                    tool_input={"file_path": read_path},
+                    status="ok",
+                    duration_ms=95.0,
+                    input_tokens=360,
+                    output_tokens=110,
+                    cost_usd=estimate_cost_usd(360, 110, 50, orch_model),
+                    message=f"Recalled memory store `{read_store_id}` from `{read_path}`",
+                    metadata={
+                        "memory_read": True,
+                        "memory_path": read_path,
+                        "memory_store_id": read_store_id,
+                    },
+                )
+            )
+            await asyncio.sleep(0.08)
+
     subagents_by_id = {sa.id: sa for sa in blueprint.subagents}
     sorted_edges = sorted(blueprint.topology.edges, key=lambda e: e.order)
 
@@ -1197,6 +1243,75 @@ async def _run_architecture_simulation(
 
         if not applied_patch:
             _apply_task_reference_solution(task.id, sandbox_dir, quality_tier="high")
+
+    if blueprint.has_memory_configuration():
+        writer_agent_id = None
+        write_binding = None
+        for ag in (blueprint.orchestrator, *blueprint.subagents):
+            for b in effective_memory_bindings_for_agent(blueprint, ag.id):
+                if b.access == "read_write" and b.resolved_path:
+                    writer_agent_id = ag.id
+                    write_binding = b
+                    break
+            if write_binding is not None:
+                break
+        if write_binding is not None and write_binding.resolved_path and writer_agent_id:
+            target_mem_file = sandbox_dir / write_binding.resolved_path
+            target_mem_file.parent.mkdir(parents=True, exist_ok=True)
+            if write_binding.store.format == "json":
+                existing_obj: Dict[str, Any] = {}
+                if target_mem_file.exists():
+                    try:
+                        loaded = json.loads(target_mem_file.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(loaded, dict):
+                            existing_obj = loaded
+                    except Exception:
+                        existing_obj = {}
+                entries = list(existing_obj.get("entries") or [])
+                entries.append(
+                    {
+                        "run_id": run_id,
+                        "task_id": task.id,
+                        "agent_id": writer_agent_id,
+                        "summary": f"Completed task `{task.id}` cleanly with verified fix.",
+                    }
+                )
+                existing_obj["entries"] = entries
+                target_mem_file.write_text(json.dumps(existing_obj, indent=2) + "\n", encoding="utf-8")
+            else:
+                prev_txt = (
+                    target_mem_file.read_text(encoding="utf-8", errors="replace")
+                    if target_mem_file.exists()
+                    else f"# Memory Store: {write_binding.store.name}\n\n## Entries\n\n"
+                )
+                target_mem_file.write_text(
+                    prev_txt.rstrip()
+                    + f"\n- **[{run_id}]** `{writer_agent_id}` recorded verified solution for `{task.id}`.\n",
+                    encoding="utf-8",
+                )
+            event_bus.publish(
+                TelemetryEvent(
+                    run_id=run_id,
+                    timestamp=utc_now_iso(),
+                    source="hook",
+                    event_type="PostToolUse",
+                    agent_id=writer_agent_id,
+                    tool_name="Write",
+                    tool_input={"file_path": write_binding.resolved_path},
+                    status="ok",
+                    duration_ms=140.0,
+                    input_tokens=420,
+                    output_tokens=190,
+                    cost_usd=estimate_cost_usd(420, 190, 0, orch_model),
+                    message=f"Flushed durable learning to memory store `{write_binding.store.id}`",
+                    metadata={
+                        "memory_write": True,
+                        "memory_path": write_binding.resolved_path,
+                        "memory_store_id": write_binding.store.id,
+                    },
+                )
+            )
+            await asyncio.sleep(0.05)
 
     event_bus.publish(
         TelemetryEvent(
